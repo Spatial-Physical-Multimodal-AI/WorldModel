@@ -6,6 +6,7 @@ from .naive_consistency import NaiveConsistency
 
 # Camera-controlled models
 from .camera_diffusion import CameraCausalDiffusion
+from .camera_memory_diffusion import CameraMemoryDiffusion
 from .camera_bidirectional_diffusion import CameraBidirectionalDiffusion
 from .camera_ode_regression import CameraODERegression
 from .camera_naive_consistency import CameraNaiveConsistency
@@ -18,6 +19,7 @@ __all__ = [
     "ODERegression",
     "NaiveConsistency",
     "CameraCausalDiffusion",
+    "CameraMemoryDiffusion",
     "CameraBidirectionalDiffusion",
     "CameraODERegression",
     "CameraNaiveConsistency",

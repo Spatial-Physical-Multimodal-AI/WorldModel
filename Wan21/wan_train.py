@@ -7,7 +7,7 @@ import wandb
 from wan_trainer import (
     DiffusionTrainer, BidirectionalDiffusionTrainer, ODETrainer,
     ScoreDistillationTrainer, ConsistencyDistillationTrainer,
-    CameraDiffusionTrainer, CameraBidirectionalDiffusionTrainer,
+    CameraDiffusionTrainer, CameraMemoryDiffusionTrainer, CameraBidirectionalDiffusionTrainer,
     CameraODETrainer, CameraConsistencyDistillationTrainer,
     CameraScoreDistillationTrainer
 )
@@ -67,6 +67,8 @@ def main():
         trainer = ConsistencyDistillationTrainer(config)
     elif config.trainer == "camera_diffusion":
         trainer = CameraDiffusionTrainer(config)
+    elif config.trainer == "camera_memory_diffusion":
+        trainer = CameraMemoryDiffusionTrainer(config)
     elif config.trainer == "camera_bidirectional_diffusion":
         trainer = CameraBidirectionalDiffusionTrainer(config)
     elif config.trainer == "camera_ode":

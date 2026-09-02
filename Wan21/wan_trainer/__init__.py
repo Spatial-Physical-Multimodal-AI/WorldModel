@@ -6,6 +6,7 @@ from .naive_cd import Trainer as ConsistencyDistillationTrainer
 
 # Camera-controlled trainers
 from .camera_ar_diffusion import Trainer as CameraDiffusionTrainer
+from .camera_memory_diffusion import Trainer as CameraMemoryDiffusionTrainer
 from .camera_bidirectional_diffusion import Trainer as CameraBidirectionalDiffusionTrainer
 from .camera_ode import Trainer as CameraODETrainer
 from .camera_naive_cd import Trainer as CameraConsistencyDistillationTrainer
@@ -18,6 +19,7 @@ __all__ = [
     "ScoreDistillationTrainer",
     "ConsistencyDistillationTrainer",
     "CameraDiffusionTrainer",
+    "CameraMemoryDiffusionTrainer",
     "CameraBidirectionalDiffusionTrainer",
     "CameraODETrainer",
     "CameraConsistencyDistillationTrainer",

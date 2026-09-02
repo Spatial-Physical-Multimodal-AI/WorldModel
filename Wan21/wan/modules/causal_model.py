@@ -324,8 +324,60 @@ class CausalWanSelfAttention(nn.Module):
                         ], dim=1)
 
             else:
-                # DF path removed — only Teacher Forcing is supported.
-                assert False, "Diffusion Forcing is currently not supported. Only Teacher Forcing is supported."
+                # Single-tensor causal (Diffusion Forcing / memory) path.
+                # Used by Stage 2 memory conditioning: one noisy sequence (memory
+                # frames lightly noised + current chunk noised) in a single forward
+                # pass, with blockwise causal attention (no clean/noisy split).
+                roped_query = rope_apply(q, grid_sizes, freqs).type_as(v)
+                roped_key = rope_apply(k, grid_sizes, freqs).type_as(v)
+
+                padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
+                if padded_length > 0:
+                    padded_roped_query = torch.cat(
+                        [roped_query,
+                         torch.zeros([q.shape[0], padded_length, q.shape[2], q.shape[3]],
+                                     device=q.device, dtype=v.dtype)],
+                        dim=1)
+                    padded_roped_key = torch.cat(
+                        [roped_key,
+                         torch.zeros([k.shape[0], padded_length, k.shape[2], k.shape[3]],
+                                     device=k.device, dtype=v.dtype)],
+                        dim=1)
+                    padded_v = torch.cat(
+                        [v,
+                         torch.zeros([v.shape[0], padded_length, v.shape[2], v.shape[3]],
+                                     device=v.device, dtype=v.dtype)],
+                        dim=1)
+                else:
+                    padded_roped_query, padded_roped_key, padded_v = roped_query, roped_key, v
+
+                x = flex_attention(
+                    query=padded_roped_query.transpose(2, 1),
+                    key=padded_roped_key.transpose(2, 1),
+                    value=padded_v.transpose(2, 1),
+                    block_mask=block_mask
+                )
+                x = x[:, :, :q.shape[1]].transpose(2, 1) if padded_length > 0 else x.transpose(2, 1)
+
+                # PRoPE second attention path (single tensor, no clean/noisy split)
+                if prope_enabled:
+                    if padded_length > 0:
+                        pad_zeros_p = torch.zeros(
+                            [q_p.shape[0], padded_length, q_p.shape[2], q_p.shape[3]],
+                            device=q_p.device, dtype=q_p.dtype)
+                        padded_q_p = torch.cat([q_p, pad_zeros_p], dim=1)
+                        padded_k_p = torch.cat([k_p, pad_zeros_p], dim=1)
+                        padded_v_p = torch.cat([v_p, pad_zeros_p], dim=1)
+                    else:
+                        padded_q_p, padded_k_p, padded_v_p = q_p, k_p, v_p
+
+                    x_prope = flex_attention(
+                        query=padded_q_p.transpose(2, 1),
+                        key=padded_k_p.transpose(2, 1),
+                        value=padded_v_p.transpose(2, 1),
+                        block_mask=block_mask
+                    )
+                    x_prope = x_prope[:, :, :q_p.shape[1]].transpose(2, 1) if padded_length > 0 else x_prope.transpose(2, 1)
         else:
             frame_seqlen = math.prod(grid_sizes[0][1:]).item()
             current_start_frame = current_start // frame_seqlen

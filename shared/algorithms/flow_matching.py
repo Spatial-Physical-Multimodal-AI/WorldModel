@@ -72,6 +72,12 @@ def flow_matching_loss(
     if weight is not None:
         loss = loss * weight
     if mask is not None:
+        # Boolean indexing does not auto-broadcast trailing singleton dims, so
+        # broadcast the mask to the loss shape first (e.g. (B, F, 1, 1, 1) ->
+        # (B, F, C, H, W)) to select only the masked elements.
+        mask = mask.bool()
+        if mask.shape != loss.shape:
+            mask = mask.broadcast_to(loss.shape)
         loss = loss[mask]
     if reduction == "mean":
         return loss.mean()
