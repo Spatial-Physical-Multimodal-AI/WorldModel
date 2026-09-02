@@ -1,0 +1,84 @@
+# ============================================================
+# Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ============================================================
+# Data / datasets (large, not versioned)
+# ============================================================
+dataset/
+data/
+datasets/
+*.mdb
+*.mdb-lock
+*.rank_*
+*.npz
+*.npy
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.hdf5
+*.h5
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+# ============================================================
+# Model weights / checkpoints (large, not versioned)
+# ============================================================
+/ckpts
+/ckpts/
+checkpoints/
+Wan21/wan_models/
+models/
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.bin
+*.onnx
+*.tflite
+
+# ============================================================
+# Training / inference outputs & results
+# ============================================================
+logs/
+output/
+outputs/
+results/
+training_output/
+runs/
+wandb/
+*.log
+*.csv
+*.jsonl
+*.out
+
+# ============================================================
+# Misc
+# ============================================================
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.local
+core
