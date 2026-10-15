@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,6 +23,7 @@ from omegaconf import OmegaConf
 import build_dl3dv_lmdb as short_dl3dv
 import build_long_lmdb as long
 import build_sekai_lmdb as short_sekai
+import extract_sekai
 import preprocessing_utils as inputs
 from wan_utils.dataset import CameraMemoryLMDBDataset
 from wan_utils.stage2_data import data_requirements, validate_temporal_metadata
@@ -511,6 +513,42 @@ class PreprocessingTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(sample["Ks"]).all())
                 finally:
                     dataset.env.close()
+
+
+class SekaiExtractionTests(unittest.TestCase):
+    def test_default_output_matches_raw_dataset_root(self):
+        with (
+            mock.patch.object(sys, "argv", ["extract_sekai"]),
+            mock.patch.object(extract_sekai, "extract") as extract,
+        ):
+            extract_sekai.main()
+        extract.assert_called_once_with(
+            Path("data/raw/Sekai"), Path("data/raw/sekai-game-walking"), 0, False,
+        )
+
+    def test_split_archive_extracts_flat_pairs_and_checks_existing_crc(self):
+        with tempfile.TemporaryDirectory(prefix="mai-sekai-extraction-") as temporary:
+            root = Path(temporary)
+            source = root / "Sekai"
+            source.mkdir()
+            output = root / "sekai-game-walking"
+            archive_bytes = io.BytesIO()
+            with zipfile.ZipFile(archive_bytes, "w") as archive:
+                archive.writestr("nested/scene.mp4", b"video")
+                archive.writestr("nested/scene.npz", b"camera")
+            payload = archive_bytes.getvalue()
+            midpoint = len(payload) // 2
+            (source / "sekai-game-walking.zip.part_aa").write_bytes(payload[:midpoint])
+            (source / "sekai-game-walking.zip.part_ab").write_bytes(payload[midpoint:])
+            with contextlib.redirect_stdout(io.StringIO()):
+                extract_sekai.extract(source, output)
+                extract_sekai.extract(source, output, skip_existing=True)
+            self.assertEqual((output / "scene.mp4").read_bytes(), b"video")
+            self.assertEqual((output / "scene.npz").read_bytes(), b"camera")
+            self.assertFalse((output / "nested").exists())
+            (output / "scene.mp4").write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "does not match archive"):
+                extract_sekai.extract(source, output, skip_existing=True)
 
 
 if __name__ == "__main__":

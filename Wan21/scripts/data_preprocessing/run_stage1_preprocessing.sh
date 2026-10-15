@@ -7,7 +7,7 @@ export PYTHONPATH="$PWD/Wan21:$PWD/shared${PYTHONPATH:+:$PYTHONPATH}"
 
 NUM_GPUS=${NUM_GPUS:-8}
 OUTPUT_ROOT=${OUTPUT_ROOT:-data/processed/stage1}
-SEKAI_DIR=${SEKAI_DIR:-data/raw/Sekai/extracted/sekai-game-walking}
+SEKAI_DIR=${SEKAI_DIR:-data/raw/sekai-game-walking}
 SEKAI_CSV=${SEKAI_CSV:-}
 DL3DV_DIR=${DL3DV_DIR:-data/raw/DL3DV}
 VAE_PATH=${VAE_PATH:-checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth}

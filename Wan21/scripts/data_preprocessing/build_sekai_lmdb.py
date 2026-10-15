@@ -2,7 +2,7 @@
 """
 Build camera-aware LMDB from the sekai-game-walking dataset for Wan + PRoPE training.
 
-Reads RAW files directly from the sekai-game-walking `extracted/` folder:
+Reads RAW files directly from `data/raw/sekai-game-walking/`:
     - <stem>.mp4   : 1800 frames @ 30fps, 1920x1080 first-person walking video
     - <stem>.npz   : camera params
                          intrinsic  -- (3, 3) float32 NORMALIZED intrinsics
@@ -34,7 +34,7 @@ Memory-safe: each rank streams to its own LMDB shard, rank 0 merges at end.
 
 Usage (single or multi GPU):
     python Wan21/scripts/data_preprocessing/build_sekai_lmdb.py \
-        --data_dir  data/raw/sekai-game-walking/extracted/sekai-game-walking \
+        --data_dir  data/raw/sekai-game-walking \
         --csv_path  data/raw/sekai-game-walking/train/sekai-game-walking.csv \
         --output_dir data/processed/stage1/sekai \
         --vae_path   checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth

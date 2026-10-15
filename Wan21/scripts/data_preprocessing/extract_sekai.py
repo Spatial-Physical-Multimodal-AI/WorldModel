@@ -115,7 +115,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data_root", type=Path, default=Path("data/raw/Sekai"))
     parser.add_argument("--output_dir", type=Path,
-                        default=Path("data/raw/Sekai/extracted/sekai-game-walking"))
+                        default=Path("data/raw/sekai-game-walking"))
     parser.add_argument("--max_videos", type=int, default=0, help="0 extracts all paired videos")
     parser.add_argument("--skip_existing", action="store_true",
                         help="reuse existing files only after size and CRC validation")

@@ -17,9 +17,10 @@ MAI-WM/
 │   ├── raw/
 │   │   ├── Sekai/
 │   │   │   ├── sekai-game-walking.zip.part_aa
-│   │   │   ├── sekai-game-walking.zip.part_ab
-│   │   │   └── extracted/sekai-game-walking/   # 配对 MP4 / NPZ
-│   │   └── DL3DV/                            # 分区 / 场景 / images_8、transforms.json
+│   │   │   └── sekai-game-walking.zip.part_ab
+│   │   ├── sekai-game-walking/               # 配对 MP4 / NPZ，直接放在此目录
+│   │   │   └── train/sekai-game-walking.csv  # 可选 caption 清单
+│   │   └── DL3DV/DL3DV-10K/                 # 1K–11K / 场景 / images_8、transforms.json
 │   └── processed/
 │       ├── stage1/{sekai,dl3dv,combined}/data/
 │       └── stage2/{sekai,dl3dv,combined}/data/
@@ -108,15 +109,23 @@ DATASETS=sekai NUM_GPUS=8 MAX_VIDEOS=8 EXTRACT_SEKAI=1 \
 ```bash
 python Wan21/scripts/data_preprocessing/extract_sekai.py \
   --data_root data/raw/Sekai \
-  --output_dir data/raw/Sekai/extracted/sekai-game-walking \
+  --output_dir data/raw/sekai-game-walking \
   --max_videos 8 --skip_existing
 ```
 
-CSV 为可选输入，使用 `videoFile`、`caption` 列。用 `SEKAI_CSV` 指定实际清单；未提供或对应 caption 为空时，使用构建器定义的通用场景描述，不会自动生成逐视频语义标注。当前提供的 ZIP 内没有 caption CSV。
+独立解压全量数据时使用 `--max_videos 0`。压缩分片保留在 `data/raw/Sekai/`，不要把 MP4/NPZ 再放入额外的 `extracted/` 子目录；Sekai 构建器只读取 `SEKAI_DIR` 的直接子文件。
+
+CSV 为可选输入，使用 `videoFile`、`caption` 列。用 `SEKAI_CSV` 指定实际清单，例如 `SEKAI_CSV=data/raw/sekai-game-walking/train/sekai-game-walking.csv`；未提供或对应 caption 为空时，使用构建器定义的通用场景描述，不会自动生成逐视频语义标注。当前提供的 ZIP 内没有 caption CSV，清单需单独准备。
 
 ### DL3DV 与合并
 
 DL3DV 读取解压后的 `images_8/`（或 `images/`）及 `transforms.json`，不是直接读取视频。它没有可靠的真实帧率。较短场景在后期仍作为辅助样本保留，不拉伸成 30 秒，也不全部丢弃；完整 30 秒时域由 Sekai 等真实定帧率长视频承担。
+
+场景发现会递归扫描 `DL3DV_DIR`，所以 `data/raw/DL3DV/DL3DV-10K/<分区>/<场景>/` 可直接使用，无须搬平所有图片。每个场景必须有有效的 `transforms.json`，其中每个 `frames[].file_path` 的文件名都必须对应到同场景 `images_8/`（优先）或 `images/` 中可完整解码、尺寸一致的图片。仅有场景目录不代表解压成功；缺失 `transforms.json` 的场景甚至不会被构建器发现。无法恢复的场景应整体移到 `data/quarantine/` 等 **`DL3DV_DIR` 之外**的位置，不能只在原目录下改名为 `bad/`。
+
+默认 Stage 2 配置的最低长度是 32 个 latent，即至少 125 张连续图片。完整但短于该长度的场景不属于损坏数据，应保留原始数据；满足 Stage 1 的长度要求时仍可用于 Stage 1，而 Stage 2 会明确记录 `trajectory too short` 并跳过。不要靠补帧、重复图片或删除中间损坏帧来满足长度要求，这会破坏原有时间与相机对齐。
+
+ZIP 大小及 CRC 校验通过，也不代表其中的 PNG 或相机参数本身有效。若重新下载的官方 ZIP 与本地异常文件一致，应记录为上游数据缺陷；没有完整且对齐的替代来源时，隔离整个场景，不放宽解码或相机校验来掩盖错误。
 
 本机检查的前 16 个 DL3DV 场景为 306–419 张图、77–105 个 VAE latent，均不足完整的 124 帧目标，且没有 FPS 字段。因此不能通过简单降低课程数字或重复图片解决长度差异。
 
@@ -142,7 +151,7 @@ Stage 1 同样支持上述数据集选择及仅合并模式。
 | `OVERWRITE` | `0` | 是否允许替换已有合并目标 |
 | `EXTRACT_SEKAI` | `0` | 构建前解压/校验 Sekai 配对文件 |
 | `SEKAI_ARCHIVE_ROOT` | `data/raw/Sekai` | ZIP 分片目录 |
-| `SEKAI_DIR` | `data/raw/Sekai/extracted/sekai-game-walking` | MP4/NPZ 目录 |
+| `SEKAI_DIR` | `data/raw/sekai-game-walking` | MP4/NPZ 目录 |
 | `SEKAI_CSV` | 空 | caption CSV |
 | `DL3DV_DIR` | `data/raw/DL3DV` | 场景根目录 |
 | `OUTPUT_ROOT` | `data/processed/stage1` 或 `stage2` | 对应阶段输出根目录 |
