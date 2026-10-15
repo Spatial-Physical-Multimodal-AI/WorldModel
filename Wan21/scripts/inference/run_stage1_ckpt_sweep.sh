@@ -13,7 +13,7 @@
 #   9 + 10 = 19 steps -> 20 poses -> matches --num_output_frames 20
 #
 # Intrinsics: sekai-style normalized (0.5, 0.8889, 0.5, 0.5)
-#   (must match the sekai training distribution; see train_v2.md)
+#   (must match the sekai training distribution; see README.md)
 #
 # Usage (AFTER stopping training so the 8 GPUs are free):
 #   bash Wan21/scripts/inference/run_stage1_ckpt_sweep.sh
@@ -31,14 +31,15 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/../../.."; pwd)"
 cd "$PROJECT_ROOT"
-export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+export PYTHONPATH="$PWD/Wan21:$PWD/shared${PYTHONPATH:+:$PYTHONPATH}"
 export NCCL_DEBUG=WARN
 export WANDB_MODE=offline
 # Single-GPU inference via direct python (no torchrun). Drop any stale
 # distributed-launch env vars that would otherwise trigger a hanging nccl init.
 unset LOCAL_RANK RANK WORLD_SIZE MASTER_ADDR MASTER_PORT 2>/dev/null || true
 
-PYTHON_BIN="${PYTHON_BIN:-/home/lmy/anaconda3/envs/minwm/bin/python}"
+PYTHON_BIN="${PYTHON_BIN:-python}"
+CHECKPOINT_DIR="${CHECKPOINT_DIR:-checkpoints/stage1}"
 CONFIG_PATH="${CONFIG_PATH:-Wan21/configs/bidirectional_camera_v2.yaml}"
 DATA_PATH="${DATA_PATH:-Wan21/prompts/demos_sekai.txt}"
 TRAJECTORY="${TRAJECTORY:-i*9,k*10}"
@@ -66,7 +67,7 @@ gpu_idx=$FIRST_GPU
 pids=()
 for step in $CKPT_STEPS; do
   step_str="$(printf '%06d' "$step")"
-  ckpt="logs/bidirectional_camera_v2/checkpoint_model_${step_str}/model.pt"
+  ckpt="$CHECKPOINT_DIR/checkpoint_model_${step_str}/model.pt"
   out_dir="$OUTPUT_ROOT/ckpt_${step_str}"
   log_file="$LOG_ROOT/ckpt_${step_str}.log"
 

@@ -3,8 +3,13 @@ import numpy as np
 
 def get_array_shape_from_lmdb(env, array_name):
     with env.begin() as txn:
-        image_shape = txn.get(f"{array_name}_shape".encode()).decode()
+        raw_shape = txn.get(f"{array_name}_shape".encode())
+        if raw_shape is None:
+            raise ValueError(f"{env.path()}: missing {array_name}_shape metadata")
+        image_shape = raw_shape.decode()
         image_shape = tuple(map(int, image_shape.split()))
+        if not image_shape or image_shape[0] < 0 or any(size <= 0 for size in image_shape[1:]):
+            raise ValueError(f"{env.path()}: invalid {array_name}_shape: {image_shape}")
     return image_shape
 
 

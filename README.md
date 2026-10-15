@@ -1,375 +1,420 @@
-# MAI-WM — 相机条件世界模型（Stage 1 双向 + Stage 2 因果长时域记忆）
+# MAI-WM
 
-本仓库是 minWM 相机条件世界模型流水线的自包含副本，包含两阶段训练：
+基于 Wan 2.1 T2V 1.3B 的相机条件视频世界模型，提供数据预处理、双向相机训练与长时域续写训练。
 
-- **Stage 1**：双向（non-causal）流匹配 SFT（20 隐变量帧，PRoPE 相机条件）。
-- **Stage 2**：因果长时域世界模型（240 隐变量帧 / 60 s，HY-WorldPlay 风格
-  FOV + 时间双召回记忆）。设计详见 [`docs/stage2_design.md`](docs/stage2_design.md)。
+| 阶段 | 数据 | 模型输入与训练目标 |
+|------|------|--------------------|
+| Stage 1 | 77 个视频帧编码为 20 个隐变量帧 | 双向 PRoPE 相机条件流匹配 |
+| Stage 2 | 连续长轨迹窗口，默认最多 124 个隐变量帧 | 最多 20 帧历史＋4 帧预测；补缺记忆、历史回放与约 30 秒课程 |
 
-原项目（`/home/lmy/lmy/minwm/minwm`）未做任何改动。
+Stage 2 使用 **CCM（Context-Complementary Memory，补缺记忆）**，不再默认按 FOV 重叠排序。它复用已有 VAE 隐变量和 Stage 1 的全部生成器参数，**新增可训练参数为零**。方法细节见 [Stage 2 设计文档](docs/stage2_design.md)。
 
-模型为 **Wan 2.1 T2V 1.3B** 扩散模型，训练数据为两个带相机姿态的合成视频数据集。
-Stage 1 对**全量源数据**各切 1 个 77 帧（~2.5 s）短片段（20 隐变量帧），实际样本数为
-**1,598 + 9,639 = 11,236**（LMDB 42 GB）：
+## 目录
 
-| 数据集 | 源数据量 | Stage 1 采样 | 分辨率 | 相机表示 |
-|--------|--------|-------------|--------|----------|
-| sekai-game-walking | 1,618 片段（60 s @ 30 fps） | 每片段 1 个 77 帧 clip → 1,598 样本 | 384×640 | `.npz`（w2c） |
-| DL3DV-10K | 9,676 场景（`1K/`…`10K/`） | 每场景 1 个 77 帧 clip → 9,639 样本 | 480×853 | `transforms.json`（c2w） |
-
-> 说明：Stage 1 是 20 隐变量帧的双向模型，只需 ~2.5 s 的短片段，故每个源视频/场景只切
-> 1 个 clip（`clips_per_video=1` / `clips_per_scene=1`）。Stage 2 则存**整条轨迹**（240
-> 隐变量帧 / 60 s），故其 LMDB 会显著更大、构建更久。
-
----
-
-## 1. 数据集布局（Dataset layout）
-
-### sekai-game-walking
-
-```
-/home/lmy/lmy/datasets/sekai-game-walking/
-├── train/                      # sekai-game-walking.csv（caption 清单）
-├── extracted/sekai-game-walking/  # 1,618 个片段（.mp4 + .npz）
-│   ├── <stem>.mp4              # 1800 帧 @ 30 fps（60 s）
-│   └── <stem>.npz              # dict: "intrinsic" (3,3), "extrinsic" (T,4,4) w2c
-└── extracted/                  # 可选：抽帧结果
-```
-
-### DL3DV-10K
-
-```
-/home/lmy/lmy/datasets/DL3DV/{1K,2K,...,10K}/   # 9,676 个场景，构建脚本递归扫描
-└── <scene_id>/
-    ├── images_8/               # PNG 帧，8 个视角
-    └── transforms.json         # 相机位姿（OpenGL c2w）
+```text
+MAI-WM/
+├── data/
+│   ├── raw/
+│   │   ├── Sekai/
+│   │   │   ├── sekai-game-walking.zip.part_aa
+│   │   │   ├── sekai-game-walking.zip.part_ab
+│   │   │   └── extracted/sekai-game-walking/   # 配对 MP4 / NPZ
+│   │   └── DL3DV/                            # 分区 / 场景 / images_8、transforms.json
+│   └── processed/
+│       ├── stage1/{sekai,dl3dv,combined}/data/
+│       └── stage2/{sekai,dl3dv,combined}/data/
+├── checkpoints/
+│   ├── pretrained/Wan2.1-T2V-1.3B/
+│   ├── stage1/8000/model.pt
+│   └── stage2/
+├── Wan21/
+│   ├── configs/
+│   ├── scripts/{data_preprocessing,training,inference,utils}/
+│   ├── model/
+│   ├── pipeline/
+│   ├── wan/
+│   ├── wan_trainer/
+│   ├── wan_utils/
+│   ├── wan_train.py
+│   └── wan_inference.py
+├── shared/
+└── docs/
 ```
 
-### 相机约定
+路径均以项目根目录为基准，不依赖特定机器。Shell 入口会自行切换到根目录；直接运行 Python 时需先进入根目录。原始数据、LMDB、权重、日志及生成视频不纳入 Git；`.gitkeep` 只保留目录结构。
 
-数据集中 `w2c` / `transforms.json` 存储的是 **OpenGL（列主序）camera-to-world** 位姿。入库前统一转换为 **OpenCV world-to-camera** 并左乘 `diag(1, -1, -1, 1)`：
+`data/` 和 `checkpoints/` 按整目录忽略，避免 `git add .` 或 `git status` 递归扫描本地数据及权重。新增空目录占位文件时，只对明确的 `.gitkeep` 路径执行 `git add -f -- 路径/.gitkeep`；不要用递归的目录反忽略规则开放整个存储目录。
 
-```
-c2w = load(npz["w2cs"])                      # (T,4,4)  / transforms.json
-w2c = np.linalg.inv(c2w)                     # world-to-camera
-w2c_cv = np.diag([1,-1,-1,1]) @ w2c          # OpenCV 约定
-```
+## 环境与权重
 
-相机内参（fx, fy, cx, cy）按原始分辨率归一化后存储为 `intrinsics (N,4)`。
-
----
-
-## 2. 构建两个逐数据集 LMDB
-
-两个数据集分别构建为独立 LMDB，再合并（见第 3 节）。构建脚本位于 `Wan21/scripts/data_preprocessing/`，需在 **项目根目录** 运行（脚本内部会 `cd` 到根目录并设置 `PYTHONPATH`）。
-
-### 2a. sekai-game-walking LMDB
+使用 `mai` Conda 环境：
 
 ```bash
-# 冒烟测试：只处理 2 个视频、每视频 1 个片段
-MAX_VIDEOS=2 NUM_GPUS=1 bash Wan21/scripts/data_preprocessing/run_build_sekai_lmdb.sh
-
-# 完整构建（默认 8 GPU 并行）
-bash Wan21/scripts/data_preprocessing/run_build_sekai_lmdb.sh
+conda activate mai
+cd MAI-WM
+export PYTHONPATH="$PWD/Wan21:$PWD/shared${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-| 环境变量 | 默认值 | 说明 |
+新环境可使用 Python 3.10 或已有的兼容运行时，按 [requirements.txt](requirements.txt) 安装依赖。当前验证环境为 Python 3.12、PyTorch 2.9.1 + CUDA 12.8、NVIDIA H200；这不代表已经覆盖其他软硬件组合。
+
+```bash
+python -m pip install -r requirements.txt
+hf download Wan-AI/Wan2.1-T2V-1.3B \
+  --local-dir checkpoints/pretrained/Wan2.1-T2V-1.3B
+```
+
+基础模型目录需包含配置、扩散模型权重、`Wan2.1_VAE.pth`、`models_t5_umt5-xxl-enc-bf16.pth` 和 `google/umt5-xxl/` tokenizer。**Stage 1 检查点只保存生成器，不能替代文本编码器、tokenizer 和 VAE。**
+
+Stage 2 默认从 [配置](Wan21/configs/causal_camera_memory.yaml) 中的 `checkpoints/stage1/8000/model.pt` 初始化。加载为严格匹配，缺失、额外或形状不兼容的参数都会报错，不静默退回基础模型或随机权重。也支持 `generator`、`model` 或直接 state dict 格式，以及规范化后的 FSDP/编译包装键。
+
+## 数据预处理
+
+### 两个阶段入口
+
+预处理目录只保留两个 Shell 入口：
+
+| 入口 | 工作 |
+|------|------|
+| [run_stage1_preprocessing.sh](Wan21/scripts/data_preprocessing/run_stage1_preprocessing.sh) | 构建短片段库，再合并选定数据集 |
+| [run_stage2_preprocessing.sh](Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh) | 构建变长连续轨迹窗口，再合并并校验课程覆盖 |
+
+**旧的 `run_build_v2_lmdb.sh` 不是 Stage 2 预处理。** 旧名称中的 V2 指 Sekai＋DL3DV 的 Stage 1 混合数据版本，合并的仍是短片段库。现在以阶段命名，避免将数据版本误认为训练阶段。
+
+底层 [build_sekai_lmdb.py](Wan21/scripts/data_preprocessing/build_sekai_lmdb.py) 和 [build_dl3dv_lmdb.py](Wan21/scripts/data_preprocessing/build_dl3dv_lmdb.py) 服务 Stage 1；[build_long_lmdb.py](Wan21/scripts/data_preprocessing/build_long_lmdb.py) 服务 Stage 2。[merge_v2_lmdb.py](Wan21/scripts/data_preprocessing/merge_v2_lmdb.py) 是按 schema 检查的通用合并器，支持两种格式，但不允许把长、短格式混合。
+
+### Sekai 解压与编码
+
+支持完整 ZIP 或按字节拆分的 `sekai-game-walking.zip.part_*`。解压器直接跨分片读取，不额外拼接一份约 90 GB 的 ZIP；仅提取配对 MP4/NPZ 和 CSV。已有文件必须通过大小及 CRC 校验才会复用。
+
+先处理一个可检查的子集：
+
+```bash
+DATASETS=sekai NUM_GPUS=8 MAX_VIDEOS=8 EXTRACT_SEKAI=1 \
+  bash Wan21/scripts/data_preprocessing/run_stage1_preprocessing.sh
+
+DATASETS=sekai NUM_GPUS=8 MAX_VIDEOS=8 EXTRACT_SEKAI=1 \
+  bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+默认分辨率为 480×832。两次命令分别生成：
+
+- `data/processed/stage1/sekai/data` 和 `data/processed/stage1/combined/data`；
+- `data/processed/stage2/sekai/data` 和 `data/processed/stage2/combined/data`。
+
+全量处理时将 `MAX_VIDEOS=0`。若替换已存在的输出，需显式设置 `OVERWRITE=1`；正式全量编码前应预留磁盘空间。只有 Sekai 时务必设置 `DATASETS=sekai`，默认数据集列表还包含 DL3DV。
+
+也可独立解压：
+
+```bash
+python Wan21/scripts/data_preprocessing/extract_sekai.py \
+  --data_root data/raw/Sekai \
+  --output_dir data/raw/Sekai/extracted/sekai-game-walking \
+  --max_videos 8 --skip_existing
+```
+
+CSV 为可选输入，使用 `videoFile`、`caption` 列。用 `SEKAI_CSV` 指定实际清单；未提供或对应 caption 为空时，使用构建器定义的通用场景描述，不会自动生成逐视频语义标注。当前提供的 ZIP 内没有 caption CSV。
+
+### DL3DV 与合并
+
+DL3DV 读取解压后的 `images_8/`（或 `images/`）及 `transforms.json`，不是直接读取视频。它没有可靠的真实帧率。较短场景在后期仍作为辅助样本保留，不拉伸成 30 秒，也不全部丢弃；完整 30 秒时域由 Sekai 等真实定帧率长视频承担。
+
+本机检查的前 16 个 DL3DV 场景为 306–419 张图、77–105 个 VAE latent，均不足完整的 124 帧目标，且没有 FPS 字段。因此不能通过简单降低课程数字或重复图片解决长度差异。
+
+```bash
+# 构建两个数据集，并检查混合库能够覆盖完整课程
+DATASETS="sekai dl3dv" NUM_GPUS=8 \
+  bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+
+# 已分别构建两个数据集时，只做 CPU 合并
+DATASETS="sekai dl3dv" BUILD_DATA=0 OVERWRITE=1 \
+  bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+Stage 1 同样支持上述数据集选择及仅合并模式。
+
+若只需要单独编码 DL3DV 辅助源库，可直接运行 `build_long_lmdb.py --dataset dl3dv`，之后与 Sekai 源库合并。Stage 2 Shell 的最终合并会检查完整训练课程，因此 `DATASETS=dl3dv` 不能单独通过默认课程验收；失败不会替换已有合并目标。
+
+| 环境变量 | 默认值 | 含义 |
 |----------|--------|------|
-| `MAX_VIDEOS` | `0` | 只处理前 N 个视频（`0` = 全部） |
-| `CLIPS_PER_VIDEO` | `1` | 每个视频取 N 个片段 |
-| `CLIP_STRIDE` | `0` | 片段间隔（`0` = 自动按 20 s 均匀采样） |
-| `OUTPUT_DIR` | `./dataset/SekaiGameWalking` | LMDB 输出目录（`data.mdb`） |
-| `NUM_GPUS` | `8` | 并行 GPU 数 |
-| `AUTO_GPU` | `0` | `1` = 自动选择最空闲的 GPU |
+| `DATASETS` | `sekai dl3dv` | 要构建/合并的数据集；允许只选一个 |
+| `NUM_GPUS` | `8` | 单节点编码进程数 |
+| `BUILD_DATA` | `1` | `0` 时仅合并已有源库；避免与 Conda 编译环境的 `BUILD` 变量冲突 |
+| `OVERWRITE` | `0` | 是否允许替换已有合并目标 |
+| `EXTRACT_SEKAI` | `0` | 构建前解压/校验 Sekai 配对文件 |
+| `SEKAI_ARCHIVE_ROOT` | `data/raw/Sekai` | ZIP 分片目录 |
+| `SEKAI_DIR` | `data/raw/Sekai/extracted/sekai-game-walking` | MP4/NPZ 目录 |
+| `SEKAI_CSV` | 空 | caption CSV |
+| `DL3DV_DIR` | `data/raw/DL3DV` | 场景根目录 |
+| `OUTPUT_ROOT` | `data/processed/stage1` 或 `stage2` | 对应阶段输出根目录 |
+| `VAE_PATH` | `checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth` | VAE 权重 |
+| `MAX_VIDEOS` / `MAX_SCENES` | `0` | 数据量限制，`0` 为全部 |
+| `TARGET_H` / `TARGET_W` | Stage 1 为 `480` / `832`；Stage 2 从配置派生 | 编码分辨率；Stage 2 显式覆盖与训练冲突时在编码前拒绝 |
+| `FRAMES_PER_CLIP` | `77` | Stage 1 片段帧数 |
+| `CLIPS_PER_VIDEO` / `CLIPS_PER_SCENE` | `1` | Stage 1 每条源数据的片段数 |
+| `CLIP_STRIDE` | `0` | Stage 1 起点间隔，`0` 使用构建器默认选择 |
+| `CONFIG_PATH` | `Wan21/configs/causal_camera_memory.yaml` | Stage 2 预处理和训练共用的配置 |
+| `TARGET_FPS` | 从配置读取，默认 `16` | Stage 2 视频采样帧率；显式覆盖必须与配置一致 |
+| `TARGET_FRAMES` | `4 × max(horizon_frames) − 3`，默认 `493` | Stage 2 每个连续窗口的最大视频帧数，不能低于课程需求 |
+| `MIN_LATENTS` | `memory_frames + (replay_chunks + 1) × pred_latent_size`，默认 `32` | 完整历史、回放与目标的最低长度，不能低于配置需求 |
+| `MASTER_PORT` | Stage 1 `29501`、Stage 2 `29502` | 单节点 rendezvous 端口 |
 
-> 注意：v2 流水线会覆盖 `OUTPUT_DIR` 为 `./dataset/sekai`，避免覆盖原始的 sekai-only LMDB（见第 3 节）。
+两个脚本均透传额外参数给 Python 构建器。Stage 2 的分辨率也必须与训练配置 `image_or_video_shape` 的 latent 空间尺寸一致，不能只改预处理分辨率。编码和合并错误会以非零状态退出。
 
-### 2b. DL3DV-10K LMDB
+### 格式与数据完整性
+
+| 字段 | Stage 1 单样本 | Stage 2 单样本 | 类型 |
+|------|----------------|----------------|------|
+| `latents` | `(20,16,60,104)` | `(F,16,60,104)` | fp16 |
+| `prompts` | 文本 | 文本 | UTF-8 |
+| `intrinsics` | `(4,)` | `(4,)` | fp32 |
+| `poses` | `(20,7)` | `(F,7)` | fp32 |
+| `lengths` | 无 | `(1,)`，内容为 `F` | int32 |
+| `temporal` | 无 | 采样模式、源/目标 FPS、源帧数、窗口首尾索引、编码视频帧数、`source_id` | JSON |
+
+相机约定为 OpenCV world-to-camera；内参为归一化的 `[fx,fy,cx,cy]`。DL3DV 的 OpenGL camera-to-world 会先转换。读取时对位姿做首帧对齐与平移尺度归一化；相机帧索引与 VAE 的 4 倍时间步长对齐。
+
+**相机尺度以实际模型窗口为单位，与 Stage 1 一致。** Stage 2 先选历史/目标，再对该窗口做首相机对齐，并将全部平移除以同一个最大位移模长。普通窗口、每个回放窗口、实际冷启动前缀以及推理窗口分别处理，不能先按整条未来轨迹缩放再切片。原始 LMDB 中保存的相机不需要因此重编码。
+
+- OpenCV 相机坐标为右 `+X`、下 `+Y`、前 `+Z`；相机中心是 `C=-Rᵀt`，不能直接把 w2c 的 `t` 当成移动方向。例如无旋转时向前移动，对应 w2c 的 `t_z` 为负。
+- 只使用一个正标量缩放三个平移分量，不对各轴分别做 min-max，也不改变正负号或旋转；纯旋转/静止轨迹不会除以零。
+- `w/s/a/d/u/dn` 分别对应前/后/左/右/上/下，旋转后的平移沿相机局部坐标。动作解析器保留原有每步 `0.08` 单位、旋转 `9°` 的行为，不修改 Stage 1 已有的动作约定。
+- 归一化在 FP32 下完成，再转换成模型精度；修改未使用的未来相机不会改变当前窗口条件。
+
+Wan VAE 的精确长度关系是 **`F_video = 4 × F_latent − 3`**，不是简单的四倍：
+
+- 20 个隐变量帧解码为 77 个视频帧；
+- 124 个隐变量帧解码为 493 帧，按 16 FPS 播放为 **30.8125 秒**；
+- 240 个隐变量帧解码为 957 帧，按 16 FPS 播放为 **59.8125 秒**。
+
+Sekai 先读取真实源 FPS，再按 `round(j × source_fps / video_fps)` 选择视频与相机的共同源帧索引，再按配置切成连续长窗口；不把任意长度视频挤压到固定帧数。输入长度向下裁到 VAE 可完整编码的 `4k+1`：
+
+- 10 秒、30 FPS 的视频只得到约 40 个隐变量帧，不会被误当成接近 20 秒的轨迹；
+- 超过约 30 秒的视频分成多个窗口。相邻标准窗口共享一个边界帧，最后一个完整窗口向尾部对齐，必要时增加重叠，不扔掉整个后半段；
+- 不重复补帧、不插值伪造历史。源 FPS 低于目标 FPS、无效时基或检测到的可变帧率会明确报错/跳过，应先转换为合适的定帧率视频。
+- DL3DV 按原图像顺序切窗，较短场景直接保留原长，`sampling=ordered_images`、`source_fps=null`；不伪造真实秒数。
+
+默认最短轨迹 32 个隐变量帧对应 125 个输入视频帧：20 帧历史＋两块各 4 帧的回放＋4 帧目标。独立 Python 构建器仍允许显式 `--min_latents 28` 用于旧的单块回放实验；通过正式 Shell 或提供 `--training_config` 时，会检查它不能低于该配置的回放需求。
+
+**默认目标是 30.8125 秒，不是 60 秒。** 本机 8 条 Sekai 源视频实测各为 1800 帧、约 30.0003 FPS、59.9994 秒。每条按定 16 FPS 切成两个 493 视频帧→124 latent 窗口，对应源帧范围 `[0,923]` 和 `[870,1793]`；尾部得到覆盖，没有把 60 秒压缩播放成 30 秒。窗口首尾真实时间差约 30.7664 秒，解码播放时长为 30.8125 秒；首尾时间差不包含最后一帧的显示时长。
+
+`MAX_VIDEOS` 限制原始视频数，不是切窗后的记录数。多个窗口保留共同 `source_id`，必须放在相同数据划分中；不同输入文件若仍来自同一场景/原视频，也应继续按更高层级分组，防止重叠与邻接片段泄漏到验证集。
+
+60 秒只作为可选后续扩展：将课程改为 `[32,64,124,240]`、步数边界 `[0,1000,3000,6000]`，预处理会自动派生 957 帧窗口，对应 59.8125 秒播放。若要求**严格不少于 60 秒**且仍每块 4 latent，则需 `244` latent / 973 视频帧 / 60.8125 秒及足够长的真实源视频；现有约 60 秒片段不足这一档，不能靠重复帧或只改课程数字绕过校验。
+
+损坏视频、缺失图片/NPZ、无效相机、短轨迹等会打印 `[skip] 路径: 原因` 并跳过整条样本，不补造相机或拼接剩余帧。模型加载、CUDA、磁盘错误不会伪装成坏样本。全部样本无效时失败退出。
+
+合并器校验字段、形状、逐记录长度、时基元数据及完成标记。Stage 2 正式合并还会在发布前检查配置对应的空间尺寸、采样 FPS 和每一档 horizon 的可用轨迹；失败时保留原合并目标。中断后的完整分片可使用 [merge_sekai_ranks.py](Wan21/scripts/data_preprocessing/merge_sekai_ranks.py) 离线合并，该工具也支持 DL3DV 和长轨迹格式。
+
+缺少 `temporal` 字段的旧 Stage 2 LMDB 需要重建，训练不会根据隐变量数量猜测原视频时长。仅检查已有数据不需要 GPU：
 
 ```bash
-# 冒烟测试：只处理 1 个场景
-MAX_SCENES=1 NUM_GPUS=1 bash Wan21/scripts/data_preprocessing/run_build_dl3dv_lmdb.sh
-
-# 完整构建（默认 8 GPU 并行）
-bash Wan21/scripts/data_preprocessing/run_build_dl3dv_lmdb.sh
+python -m wan_utils.stage2_data \
+  --data_path data/processed/stage2/combined/data \
+  --training_config Wan21/configs/causal_camera_memory.yaml \
+  --check_records
 ```
 
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `MAX_SCENES` | `0` | 只处理前 N 个场景（`0` = 全部） |
-| `CLIPS_PER_SCENE` | `2` | 每个场景取 N 个片段 |
-| `CLIP_STRIDE` | `0` | 片段间隔 |
-| `OUTPUT_DIR` | `./dataset/DL3DV` | LMDB 输出目录 |
-| `NUM_GPUS` | `8` | 并行 GPU 数 |
-| `AUTO_GPU` | `0` | `1` = 自动选择最空闲的 GPU |
+常规预检检查训练配置、每条记录的字节数、相机有效性及课程覆盖；`--check_records` 额外逐条读取隐变量，检查 NaN/Inf。大数据集建议在正式训练前做一次完整 CPU 检查，而不是到随机采中坏记录后才浪费训练。训练模块导入不再提前初始化 CUDA，参数校验先于模型加载；纯 latent 的 Stage 2 训练不加载未使用的 VAE。
 
-### LMDB 记录格式
+校验报告分别列出每档的完整时域池和辅助池。仅证明某一档有可用数据不代表训练规模足够，正式实验仍需更多独立场景与长轨迹。
 
-| key | shape | dtype | 说明 |
-|-----|-------|-------|------|
-| `latents` | `(N, 20, 16, 60, 104)` | fp16 | VAE 编码后的隐变量（`B,T,C,H,W`） |
-| `prompts` | 序列化文本 | - | 每帧/每片段的 prompt |
-| `intrinsics` | `(N, 4)` | fp32 | `[fx, fy, cx, cy]`（归一化） |
-| `poses` | `(N, 20, 7)` | fp32 | 每帧 `[tx,ty,tz,qx,qy,qz,qw]`（w2c 分解） |
+当前已构建的验证子集包含 8 条 Sekai 来源切出的 16 个窗口，以及 8 个真实 DL3DV 场景，共 24 条记录：
 
----
+| 课程 horizon | 完整池 | 辅助池 |
+|--------------|--------|--------|
+| 32 | 24 | 0 |
+| 64 | 24 | 0 |
+| 124 | 16 个定帧率视频窗口 | 8 个 DL3DV 场景 |
 
-## 3. 合并为 `./dataset/V2/data`
+Sekai 每个窗口为 `(124,16,60,104)`；DL3DV 保存 77–90 个真实 latent，训练按块对齐后有效 horizon 为 76–88。没有为短场景重复帧或创建伪造的长样本。
 
-将两个逐数据集 LMDB 合并为一个训练 LMDB（`merge_v2_lmdb.py` 顺序读取各源并重新编号）：
+## 训练
+
+### Stage 1
 
 ```bash
-# 仅合并两个已构建的 LMDB（无 GPU）
-bash Wan21/scripts/data_preprocessing/run_build_v2_lmdb.sh
-
-# 先重建再合并
-BUILD_SEKAI=1 BUILD_DL3DV=1 bash Wan21/scripts/data_preprocessing/run_build_v2_lmdb.sh
-
-# 4 GPU 顺序构建 + 合并（每个数据集依次处理，不并行）
-bash Wan21/scripts/data_preprocessing/run_build_v2_4gpu_seq.sh
-```
-
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `SEKAI_DATA` | `./dataset/sekai/data` | sekai LMDB 数据目录 |
-| `DL3DV_DATA` | `./dataset/DL3DV/data` | DL3DV LMDB 数据目录 |
-| `V2_DATA` | `./dataset/V2/data` | 合并后 LMDB 目录 |
-| `BUILD_SEKAI` / `BUILD_DL3DV` | `0` | 设为 `1` 时先重建对应数据集 |
-
-> 注意：v2 的 sekai LMDB 构建到 `./dataset/sekai`（而非 `./dataset/SekaiGameWalking`），原始 sekai-only LMDB 保持不变。
-
----
-
-## 4. 训练 — Stage 1（Bidirectional SFT with camera）
-
-```bash
-# 默认 8 卡训练；AUTO_GPU=1 自动选卡，NUM_GPUS_PER_NODE 可指定卡数
 bash Wan21/scripts/training/run_stage1_bidirectional_camera_v2.sh
 ```
 
-- 入口：`Wan21/wan_train.py` → `CameraBidirectionalDiffusionTrainer`
-- 模型：`CameraBidirectionalDiffusion`（非因果、均匀时间步、相机条件 PRoPE）
-- 配置：`Wan21/configs/bidirectional_camera_v2.yaml`
+配置：[bidirectional_camera_v2.yaml](Wan21/configs/bidirectional_camera_v2.yaml)。默认 8 卡、每卡 batch size 2、学习率 `2e-6`。已有 Stage 1 权重无需重训。
 
-关键超参：
+### Stage 2：补缺记忆与长程课程
 
-| 配置项 | 值 |
-|--------|-----|
-| `trainer` | `camera_bidirectional_diffusion` |
-| `data_path` | `./dataset/V2/data` |
-| `batch_size` / `total_batch_size` | `2` / `16` |
-| `lr` | `2e-6` |
-| `seed` | `0` |
-| `image_or_video_shape` | `[1, 20, 16, 60, 104]` |
-| `num_frame_per_block` | `4` |
-| `use_camera` / `causal` | `true` / `false` |
-| `model_kwargs.timestep_shift` | `5.0` |
-| `sharding_strategy` | `hybrid_full` |
-| `gradient_checkpointing` | `true` |
+**检索原则：寻找当前上下文缺少的历史，而不是再找一份相似画面。**
 
-**监控与断点续训**
+1. 每个 4 帧历史块由已有 VAE 隐变量的时间均值、首尾差和 4×4 空间池化得到 512 维描述符，不增加视觉编码器。
+2. 固定保留首块与最近 8 帧；其余 8 帧按“相对已选上下文的条件残差 × 弱相机距离先验”贪心选择。先验不估计视锥交集。
+3. CPU 档案最多 16 块，按留一条件残差淘汰冗余块，首块不淘汰。加最近两块最多存 72 帧，480×832 下隐变量载荷约 **13.71 MiB**，不随生成时长增长。
+4. 历史前缀内部保留双向注意力；预测块读取历史和本块，但历史不能读取预测块。充分复用 Stage 1 的双向能力，损失仅作用于当前预测块。
+5. 低噪声历史增强保留细节；起始块保持干净。15% 的训练批次使用 0/4/8/12/16 帧短前缀，覆盖推理冷启动。
+6. 逐步启用两块**真实生成历史回放**：使用当前生成器从噪声采样，按帧编号写回后续上下文，停止梯度后再监督下一块。不是仅给真值历史加噪声，也不展开长计算图。
 
-- 日志：`logs/bidirectional_camera_v2/`（wandb 项目 `bidirectional_camera_v2`）
-- 每 1000 步保存 `checkpoint_model_<step>/model.pt`
-- 损失曲线（离线，从 wandb 缓存读取）：
+这里的容量仅指记忆库，不包含模型、注意力激活、输入相机轨迹和用于输出的 CPU 视频。在线检索只扫描有界档案；训练读取一个随机时间点时，需要重放此前的入库过程。
 
-```bash
-python Wan21/scripts/training/plot_offline_loss.py --out loss_curve.png --csv loss_curve.csv
-```
+默认课程如下，步数按 **optimizer step** 计：
 
-**发布最佳权重**
+| 步数 | 可采样轨迹前缀上限 | 目的 |
+|------|--------------------|------|
+| 0–999 | 32 隐变量帧，7.8125 秒播放 | 适应续写掩码与低噪声记忆 |
+| 1000–2999 | 64 帧，15.8125 秒播放 | 开始回放，逐渐接触模型自身误差 |
+| 3000 起 | 124 帧，30.8125 秒播放 | 重点学习约 30 秒续写与长间隔回访 |
 
-```bash
-BEST_STEP=001000
-mkdir -p ./ckpts/Wan21/Action2V/bidirectional
-mv logs/bidirectional_camera_v2/checkpoint_model_${BEST_STEP}/model.pt \
-   ./ckpts/Wan21/Action2V/bidirectional/model.pt
-```
+训练在加载模型/CUDA 初始化前检查完整课程的数据覆盖，并区分两类样本：
 
----
+- **完整时域池：** 轨迹长度至少达到当前 horizon；最后一档额外要求有真实视频时基。
+- **辅助池：** 满足至少 32 帧的记忆＋回放需求，但不足当前完整时域或没有真实秒数的轨迹。有效 horizon 显式取 `4 × floor(min(F,H)/4)`，不填充、不拉伸。
 
-## 4.5 训练 — Stage 2（因果长时域 + FOV/时间记忆）
+两池都非空时，每个数据并行 rank 按 **完整/辅助 1:1 交替**取样，交替计数跨 epoch 延续；辅助池为空则全部使用完整池。默认每卡 batch 1、累积 2，非冷启动 optimizer step 恰好包含一批完整样本和一批辅助样本。最后一档因此保留至少一半完整 30 秒样本，而不是被数量更多的短场景淹没；15% 冷启动批次仍按冷启动协议训练。
 
-Stage 2 把目标从 20 隐变量帧双向改为 **240 隐变量帧（60 s）因果世界模型**，并引入
-HY-WorldPlay 风格的 **FOV + 时间双召回记忆**。设计方法详见
-[`docs/stage2_design.md`](docs/stage2_design.md)。
+每条训练数据带有 `requested_horizon`、`effective_horizon`、`timed_video`，日志增加 `effective_horizon_mean` 和 `timed_full_horizon_fraction`，短数据不再静默冒充长课程。各 rank 的迭代数保持一致。长视频过少会被重复抽取，仍需扩充真实长轨迹。
+
+默认 `horizon_tail_probability: 0.5`：非冷启动目标有一半概率从**实际可用 horizon**的最后四分之一采样，其余从完整合法区间采样。完整 124 档的尾段目标起点为第 96–120 latent 帧（约 24–30 秒）。历史召回只读取目标之前的帧，两块回放仍与目标严格对齐。
+
+回放条件概率从第 1000 步开始，在 2000 步内增至 0.25；冷启动批次不回放。每次回放两块，每块默认 8 次 Euler 去噪。正式推理默认 30 步；二者共用上下文、掩码、噪声定义和采样实现，但 8 步回放是计算折中，**不是已蒸馏的 8 步模型**。
+
+零新增参数不等于零训练开销。默认 CFG 开启时，一次两块回放需要 32 个无梯度生成器前向；课程充分启用后，平均每个 microbatch 额外约 6.8 次前向。应单独记录回放开销，预算紧张时可降低 `replay_probability`，但需重新评估长期质量。
 
 ```bash
-# 构建长轨迹 LMDB（sekai -> 240 隐变量帧；DL3DV -> 整场景）
-python Wan21/scripts/data_preprocessing/build_long_lmdb.py --dataset sekai \
-    --data_dir /home/lmy/lmy/datasets/sekai-game-walking/extracted/sekai-game-walking \
-    --csv_path /home/lmy/lmy/datasets/sekai-game-walking/train/sekai-game-walking.csv \
-    --output_dir ./dataset/SekaiLong \
-    --vae_path Wan21/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
-
-python Wan21/scripts/data_preprocessing/build_long_lmdb.py --dataset dl3dv \
-    --data_dir /home/lmy/lmy/datasets/DL3DV \
-    --output_dir ./dataset/DL3DVLong \
-    --vae_path Wan21/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
-
-# 训练（8 卡；AUTO_GPU=1 自动选卡）
 bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh
+
+# 覆盖初始化权重，或设置有限训练预算
+STAGE1_CKPT=checkpoints/stage1/8000/model.pt \
+  bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh --max_steps 12000
 ```
 
-- 入口：`Wan21/wan_train.py` → `CameraMemoryDiffusionTrainer`
-- 模型：`CameraMemoryDiffusion`（因果 + PRoPE + 记忆时间步重噪 + 当前 chunk 损失掩码）
-- 数据：`CameraMemoryLMDBDataset`（从完整轨迹抽取 24 隐变量帧记忆窗口）
-- 配置：`Wan21/configs/causal_camera_memory.yaml`
+配置：[causal_camera_memory.yaml](Wan21/configs/causal_camera_memory.yaml)。默认 8 卡、每卡 batch size 1、梯度累积 2 次：
 
-关键超参：
-
-| 配置项 | 值 | 说明 |
-|--------|-----|------|
-| `trainer` | `camera_memory_diffusion` | Stage 2 trainer |
-| `image_or_video_shape` | `[1, 24, 16, 60, 104]` | 24 隐变量帧窗口 |
-| `causal` / `use_camera` | `true` / `true` | 因果 + PRoPE |
-| `teacher_forcing` | `false` | 单张量因果前向 |
-| `memory_frames` / `temporal_context_size` / `pred_latent_size` | `20` / `12` / `4` | 记忆窗口构成 |
-| `memory_timestep_min/max` | `500` / `985` | 记忆帧重噪区间 |
-| `model_kwargs.timestep_shift` | `5.0` | 与 Stage 1 一致 |
-
----
-
-## 5. 推理 — 相机控制生成
-
-### 5a. 单条轨迹生成
-
-```bash
-bash Wan21/scripts/inference/run_infer_bidirectional_camera.sh
+```text
+effective_batch = batch_size × 数据并行卡数 × grad_accum_steps = 1 × 8 × 2 = 16
 ```
 
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `CONFIG_PATH` | `Wan21/configs/bidirectional_camera_v2.yaml` | 训练配置 |
-| `CHECKPOINT_PATH` | `./ckpts/Wan21/Action2V/bidirectional/model.pt` | 权重 |
-| `DATA_PATH` | `Wan21/examples/demos_sekai.txt` | 输入文本 |
-| `OUTPUT_FOLDER` | `outputs/` | 输出目录 |
-| `SP_SIZE` | `1` | 序列并行度 |
-| `TRAJECTORY` | `w*19` | 轨迹（如 `w*19` / `a*19` / `s*19` / `d*19`） |
-| `TRAJECTORY_PATH` | 空 | 自定义轨迹文件（覆盖 `TRAJECTORY`） |
+入口核对它与 `total_batch_size` 一致，不再把名义 batch size 当成实际批量。少卡运行时应同步修改配置；例如单卡、每卡 1、累积 16 才对应总批量 16。Stage 2 当前支持数据并行，`sp_size=1`。
 
-> 该入口未显式传内参时，`intrinsics` 默认 `[0.5, 0.5, 0.5, 0.5]`。如需自定义内参，可直接调用 `wan_inference.py` 并传 `--intrinsics`。
+训练脚本支持 `CONFIG_PATH`、`STAGE1_CKPT`、`CHECKPOINT_DIR`、`LOG_DIR`、`NUM_GPUS_PER_NODE` 及多节点相关环境变量，额外命令行参数会传给训练入口。初始化权重默认遵循配置中的 `generator_ckpt`，只有显式设置 `STAGE1_CKPT` 时才覆盖，不能暗中忽略自定义配置。默认日志离线存于 `logs/stage2/`；检查点存于 `checkpoints/stage2/checkpoint_model_<step>/model.pt`。保存内容是生成器及配置/步数，不是包含优化器状态的完整断点续训快照。
 
-### 5b. 检查点扫描
+## 推理与日志
 
-对 `demos_sekai.txt` 上的多个 step 依次推理（用于挑最佳 step）：
+Stage 1：
 
 ```bash
-# 默认扫 steps 1000..8000
+CHECKPOINT_PATH=checkpoints/stage1/8000/model.pt \
+  bash Wan21/scripts/inference/run_infer_bidirectional_camera.sh
+```
+
+Stage 2 使用独立的有界记忆推理路径，而不是旧的仅 KV-cache 滚动路径：
+
+```bash
+python Wan21/wan_inference.py \
+  --config_path Wan21/configs/causal_camera_memory.yaml \
+  --checkpoint_path checkpoints/stage2/checkpoint_model_012000/model.pt \
+  --data_path Wan21/prompts/demos.txt \
+  --output_folder outputs/stage2 \
+  --num_output_frames 124 \
+  --trajectory 'w*123' \
+  --intrinsics '0.5,0.8888889,0.5,0.5'
+```
+
+`--num_output_frames` 表示**隐变量帧数**，需为 4 的倍数；相机轨迹必须提供同样数量的位姿。Stage 2 按每个实际历史＋目标窗口归一化，不根据未使用的后续控制改变当前尺度。流水线逐块生成、在线入库，并连续使用 VAE 解码缓存，避免每个 chunk 重置 VAE 带来的时间接缝；输出隐变量与像素放在 CPU，模型窗口最多 24 帧。当前 CLI 不支持 Stage 2 单图 I2V；Python 流水线可接受整块对齐的已有视频隐变量作为 seed。
+
+使用 `--trajectory_npz` 时，Stage 2 默认读取同名 MP4 的源 FPS，并按与预处理相同的时间网格选取位姿，不再把整段 NPZ 均匀挤压到输出长度。没有配对 MP4 时必须显式提供 `--trajectory_source_fps`；可用 `--trajectory_start_frame` 选择源帧起点。未指定 `--intrinsics` 时自动读取该 NPZ 的内参；位姿不足会报错，不重复补齐。输出分辨率取自配置的 latent 空间尺寸。
+
+使用 `memory_strategy: fov` 或 `recent` 可运行相同训练/推理协议下的检索消融。FOV 对照需要扫描历史，并不具备 CCM 的有界检索成本。`--use_ema` 只在检查点确实包含 EMA 时使用，缺失会明确报错。
+
+已有检查点扫描和离线曲线入口保持可用：
+
+```bash
 bash Wan21/scripts/inference/run_stage1_ckpt_sweep.sh
-
-# 自定义
-OUTPUT_ROOT=outputs/my_sweep LOG_ROOT=logs/my_sweep \
-  STEPS="1000,2000,4000" bash Wan21/scripts/inference/run_stage1_ckpt_sweep.sh
+mkdir -p outputs
+python Wan21/scripts/training/plot_offline_loss.py \
+  --out outputs/loss_curve.png --csv outputs/loss_curve.csv
 ```
 
-### 5c. DL3DV 轨迹转 npz
+扫描默认使用 8 卡；绘图默认读取 `logs/*/wandb/offline-run-*`，也可用 `--run-dir` 指定历史日志。
 
-从 DL3DV 场景的 `transforms.json` 提取相机轨迹，供推理使用：
+## 实验设计与判据
+
+目标是 **30 秒以上持续生成，并在离开后回访时保持场景一致**。固定窗口只能解决计算增长，不能单独保证画面不崩坏。条件残差和核岭回归本身不是新数学；这里的研究假设是它们与已有 VAE 表征、有界在线管理和历史回放的组合优于单纯视野召回。不能在质量实验前声称已经超过 WorldPlay 或具有首创性。
+
+### 对照组
+
+所有组从同一个 Stage 1 检查点初始化，使用相同数据划分、分辨率、训练预算、种子、20＋4 窗口和正式采样步数：
+
+| 组别 | 检索策略 | 回放 | 主要比较 |
+|------|----------|------|----------|
+| A | `recent` | `replay_probability: 0` | 仅局部时间上下文 |
+| B | `fov` | `replay_probability: 0` | FOV 检索对照；不是复现完整 WorldPlay |
+| C | `complementary` | `replay_probability: 0` | 单独评估补缺检索 |
+| D | `complementary` | 默认两块回放 | 完整方案 |
+| E | 与 D 相同，`memory_bank_capacity: 8/16/32` | 相同 | 存储、速度与一致性权衡 |
+| F | 与 D 相同，固定短 horizon／默认递增 horizon | 相同 | 隔离长程课程的贡献 |
+
+另做历史噪声消融：训练的 `memory_sigma_max`、`recent_sigma_max` 与推理的 `inference_memory_sigma` 同时置零，与默认低噪声设置对比。不要仅修改训练噪声后把分布不匹配归因于记忆机制。
+
+### 评估协议
+
+- 按**场景/原始源视频**划分训练与验证，不能把同一长视频的邻接片段分到两侧。当前 8 条预处理轨迹是连通性验证子集，不是独立质量测试集。
+- 固定直行、转身回看、闭环回访、长时间离开后返回四类相机轨迹，至少 3 个种子；主实验评估约 8/16/30 秒档位，60 秒仅作为额外外推实验，不是默认训练覆盖的质量承诺。
+- 报告完整序列及最后 10 秒的画质、运动稳定性、跨块接缝和逐时间段退化曲线；整体均值不能掩盖尾部崩坏。
+- 对近似相同位姿的回访配对评估 DINO/LPIPS 等感知一致性，并结合相机跟随指标。LPIPS 只能用于对齐或近似同视角配对，不能直接惩罚任意不同视角。
+- 单独报告长时段失效比例、置信区间，以及盲评中的纹理漂移、重复结构、物体遗失。持续正常运动与退化为静态画面应分开统计。
+- 系统侧记录 GPU 峰值、CPU 记忆库字节数、单次检索延迟、每块生成时间和回放训练开销，不能把检索加速等同于端到端生成加速。
+
+建议在正式训练前锁定 124 latent / 30.8125 秒验收集（例如 64 条控制轨迹×3 个种子，共 192 条序列）及以下**目标阈值**：严重失效比例不超过 5%，其 95% Wilson 置信区间上界不超过 10%；末 10 秒的盲评画质相对首 10 秒下降不超过 10%；回访一致性相对 A/B 的改进在配对 bootstrap 置信区间内不跨零。严重失效可定义为连续至少 1 秒的不可辨认结构/纹理崩塌，或移动控制下连续至少 2 秒的非预期冻结，由两名标注者独立判定并复核分歧。这些是预注册验收目标，**不是已经取得的结果**。
+
+只有当 30.8125 秒档位在预先固定的验证集上显著优于局部/FOV 对照，且尾部指标和盲评没有明显退化，才有依据支持“30 秒稳定”的结论。若不满足，应延长对应课程阶段或增加回放去噪步数，而不是先扩大到 60 秒或放宽验收指标。两块截断回放不能替代完整长序列质量评估。
+
+## 验证边界
+
+现有 CPU 回归测试：
 
 ```bash
-python Wan21/scripts/inference/dl3dv_to_npz.py --scene <scene_id> --out <traj.npz>
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 \
+  python -m unittest discover \
+    -s Wan21/scripts/data_preprocessing/tests -p 'test_*.py' -v
 ```
 
----
+训练连通性检查与长循环形状检查不等于记忆有效性实验，也不证明 30 秒视觉质量。正式实验必须使用经过充分 Stage 2 训练的模型；基础依赖和真实预处理数据应保留，临时测试脚本、配置及测试模型不应混入项目。
 
-## 6. 模型权重（符号链接）
+### 本机已完成的工程验证
 
-模型权重通过符号链接指向原项目，**不在本仓库内重复存储**：
+2026-10-14，使用 `mai` 环境和真实 Stage 1 第 8000 步检查点：
 
-- `ckpts/` → `/home/lmy/lmy/minwm/minwm/ckpts`
-- `Wan21/wan_models/Wan2.1-T2V-1.3B` → `../../ckpts/Wan2.1-T2V-1.3B`
-
-依赖的权重：
-
-| 组件 | 路径 |
+| 检查 | 结果 |
 |------|------|
-| VAE / T5 / DiT | `Wan21/wan_models/Wan2.1-T2V-1.3B/*` |
-| 默认配置 | `Wan21/configs/default_config.yaml` |
-| Stage 1 发布权重 | `./ckpts/Wan21/Action2V/bidirectional/model.pt` |
+| Stage 1 初始化 | 885 个权重张量严格匹配，全部有限值；未用随机模型替代 |
+| 数据 | 8 条真实 Sekai 来源→16 个 124-latent 窗口；8 个真实 DL3DV 场景→77–90 latent；8 卡编码后合并为 24 条记录 |
+| CPU 回归 | 2026-10-15 扩展到 61 项预处理/时基/课程/相机/训练模式回归，全部通过；此前 13 项临时记忆/相机检查也通过 |
+| 真实 8 卡训练 | 480×832、每卡 1、累积 2、总 batch 16，完成两个 optimizer step |
+| 课程与回放扩展路径 | 默认课程改为 30 秒之前，已验证 horizon 32→240 切换及两块回放；这不是当前默认课程 |
+| 当前 30 秒混合训练 | 在第 3000 步等价位置用真实 Stage 1 权重运行 8 卡、480×832、累积 2；loss 0.254434、梯度范数 2.052638、有效 horizon 均值 103、完整定时长样本比例 0.50，所有 rank 的权重均有更新 |
+| 损失与梯度 | 两步 loss 为 0.258379、0.375623；梯度范数为 2.119618、4.017914，均有限 |
+| 保存与重新加载 | 保存第 2 步检查点并严格重新加载；885 个张量均发生更新，形状保持兼容 |
+| 冷启动/常规/回放 | 真模型分别完成 0/8/16 帧前缀、完整记忆和两块回放的反向更新；历史输出无直接损失梯度 |
+| 因果隔离 | 改变预测块输入，不改变真实 Transformer 的历史输出 |
+| 长循环与 VAE | 低分辨率 64×96、2 步采样运行 124 个隐变量帧，连续解码为 493 帧；窗口最多 24，记忆库最多 72；视频 seed 续写与缓存重置通过 |
+| 融合注意力 | 20 次跨前缀/梯度模式调用使用 4 张编译图；480×832 对应的 37,504 padded token 前反向算子峰值约 1.51 GiB，未回退到完整分数矩阵 |
+| 正式推理 CLI | 使用默认 30 步采样和 CFG 8，完成 480×832 的 8 latent→29 帧 MP4；重新解码核对 29 帧、16 FPS |
 
----
+早期八卡连通性测试将课程边界提前、回放去噪降为 2 步，并关闭 CFG，以覆盖完整控制流；当前混合数据验证关闭冷启动和回放，专门核对长/短 1:1、真实梯度累积与权重更新。正式配置仍为渐进课程、15% 冷启动、8 步回放和 30 步推理。注意力算子峰值不是完整训练显存，低分辨率长循环也不是 30 秒画质测试。
 
-## 7. 文件清单
+上述临时脚本、配置、两步训练检查点、测试视频和专用编译缓存已清理；真实 LMDB、原始 Stage 1 检查点和正式基础模型依赖保留。没有保留随机初始化的替代模型，也没有启动持续运行的正式训练。
 
-```
-MAI-WM/
-├── README.md
-├── requirements.txt
-├── .gitignore
-├── ckpts/                                # 符号链接 → 原项目 ckpts
-├── docs/
-│   └── stage2_design.md                  # Stage 2 设计文档
-├── Wan21/
-│   ├── wan_train.py                      # 训练入口（camera_bidirectional_diffusion / camera_memory_diffusion）
-│   ├── wan_trainer/
-│   │   ├── camera_bidirectional_diffusion.py   # Stage 1 trainer
-│   │   └── camera_memory_diffusion.py          # Stage 2 trainer
-│   ├── model/
-│   │   ├── camera_bidirectional_diffusion.py   # Stage 1 模型（PRoPE 相机条件）
-│   │   ├── camera_memory_diffusion.py          # Stage 2 模型（因果 + 记忆）
-│   │   └── ...
-│   ├── configs/
-│   │   ├── default_config.yaml
-│   │   ├── bidirectional_camera_v2.yaml        # Stage 1 训练配置
-│   │   └── causal_camera_memory.yaml           # Stage 2 训练配置
-│   ├── scripts/
-│   │   ├── data_preprocessing/
-│   │   │   ├── build_long_lmdb.py              # Stage 2 长轨迹 LMDB 构建
-│   │   │   ├── run_build_sekai_lmdb.sh
-│   │   │   ├── run_build_dl3dv_lmdb.sh
-│   │   │   ├── run_build_v2_lmdb.sh
-│   │   │   ├── run_build_v2_4gpu_seq.sh
-│   │   │   └── merge_v2_lmdb.py
-│   │   ├── training/
-│   │   │   ├── run_stage1_bidirectional_camera_v2.sh
-│   │   │   ├── run_stage2_causal_camera_memory.sh
-│   │   │   └── plot_offline_loss.py
-│   │   └── inference/
-│   │       ├── run_infer_bidirectional_camera.sh
-│   │       ├── run_stage1_ckpt_sweep.sh
-│   │       └── dl3dv_to_npz.py
-│   ├── wan_utils/
-│   │   ├── dataset.py                         # CameraLatentLMDBDataset + CameraMemoryLMDBDataset
-│   │   └── memory.py                          # FOV + 时间双召回记忆（NumPy）
-│   ├── wan/modules/causal_model.py            # 因果注意力（含单张量路径修复）
-│   └── wan_models/Wan2.1-T2V-1.3B/      # 符号链接 → 原项目权重
-└── shared/
-    ├── algorithms/flow_matching.py       # 流匹配目标 / 损失（mask 广播修复）
-    ├── sp/                               # 序列并行
-    └── ...
-```
+### Stage 2 低成本代码审查（2026-10-15）
 
----
+- 修复长轨迹归一化带来的尺度偏移和未来控制依赖：实测相同前 20 帧，原 Stage 2 最大位移约为 0.189，而 Stage 1 为 1；修正后同窗口两者数值差约 `6e-8`。
+- 普通、回放、冷启动和推理相机条件统一；方向、转向后局部平移、纯旋转及不使用未来相机的回归检查通过。
+- 修复 NPZ 推理的时间压缩与默认内参不匹配，使用相同采样时基；修复配置错误延后到 GPU 编码/模型加载后才失败的问题。
+- 修复启动脚本默认参数覆盖配置内初始化权重的问题；未显式提供 `STAGE1_CKPT` 时遵循 `generator_ckpt`。
+- 预检现在能拒绝缺失/截断记录，支持完整隐变量内容检查；Stage 2 源库已存在时也要求显式 `--overwrite`，不能仅因混合库不存在就覆盖源库。
+- 回放的三个记忆窗口复用一次历史 bank 构造；不用的回放/冷启动张量不搬到 GPU。该优化降低数据准备与传输开销，不改变回放需要额外生成器前向的事实。
+- 单独使用空闲 GPU、真实 Stage 1 生成器和低分辨率 latent 完成两次梯度累积，覆盖 BF16 PRoPE、FP32 相机归一化、冷启动与两块回放反向；SGD 测试更新可测，allocator 峰值约 16.72 GiB。文本条件为测试张量，未重复加载大文本编码器；这不是完整分辨率/AdamW 的显存上限，也不是画质实验。
 
-## 8. 冒烟测试清单（已验证）
+61 项 CPU 回归和现有 24 条真实 Stage 2 记录的完整 CPU 内容校验通过；本次没有重新编码数据、修改 Stage 1 权重或启动八卡长训练。临时 GPU 检查脚本和专用编译缓存已清理，正式回归测试保留。仍需注意：默认回放是两块截断回放，不是完整 30 秒自由 rollout；保存的生成器检查点不包含优化器状态，不能当作无损断点续训快照。正式训练应使用明确的步数预算和独立输出目录，不能以代码连通性验证替代长期质量实验。
 
-迁移时按以下步骤逐项核对，确保与原项目行为一致（测试代码与产物均已清理）：
+一次同机单 CPU 线程局部计时中，在同一条真实轨迹的帧号 236（从 0 计）查询、20 帧召回预算下，CCM 检索中位数约 0.53 ms，本项目原有 20,000 点 FOV 实现约 645 ms；在线入库另约 2 ms。该结果只比较本地检索实现，不代表 WorldPlay 官方系统性能或整模型生成加速。
 
-1. **数据一致性**：对同一 sekai/DL3DV 场景构建 LMDB，`data.mdb` 与原项目 **逐字节一致**。
-2. **相机逻辑一致性**：`build_viewmats_and_Ks` / `parse_trajectory` 输出与原项目 **哈希一致**。
-3. **导入链**：`PYTHONPATH="$PWD/Wan21:$PWD/shared"` 下完整导入无报错。
-4. **训练计算一致性**：固定 seed，`CameraBidirectionalDiffusion.generator_loss` 前向 + 反向的损失值与梯度与原项目 **完全一致**。
-5. **推理配置**：默认推理配置指向 `bidirectional_camera_v2.yaml` 与 Stage 1 权重。
+## 参考
 
-### Stage 2 冒烟测试（已验证）
-
-1. **长轨迹构建**：`build_long_lmdb.py` 端到端产出 `(240, 16, 60, 104)` 隐变量轨迹。
-2. **记忆数据集**：`CameraMemoryLMDBDataset.__getitem__` 返回
-   `clean_latent (24,16,60,104)`、`viewmats (24,4,4)`、`Ks (24,3,3)`、
-   `memory_mask (24,)`（20 True 记忆帧 + 4 False 当前 chunk）。
-3. **模型前向/反向**：`CameraMemoryDiffusion.generator_loss` 在 GPU 上跑通，
-   loss 与梯度范数有限（无 NaN）。
-4. 冒烟测试代码与临时 LMDB 已按用户要求清理。
-
-### 运行环境
-
-- conda 环境：`minwm`（`/home/lmy/anaconda3/envs/minwm/bin/python`，torch 2.9.1+cu128）
-- GPU：8× NVIDIA H20（97 GB）
-
-```bash
-export PATH=/home/lmy/anaconda3/envs/minwm/bin:$PATH
-export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
-```
-
-所有脚本需在 **项目根目录** 运行（`Wan21/wan_models/...`、`Wan21/configs/...` 等为 cwd 相对路径）。
+- [Wan 2.1 官方模型](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B)
+- [HY-WorldPlay 官方代码与说明](https://github.com/Tencent-Hunyuan/HY-WorldPlay)
+- [WorldPlay 论文](https://arxiv.org/abs/2512.14614)

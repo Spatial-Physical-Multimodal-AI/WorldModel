@@ -37,6 +37,10 @@ parser.add_argument("--trajectory_npz", type=str, default=None,
                     help="Optional path to a sekai .npz; use its 'extrinsic' (T,4,4) w2c as the "
                          "camera trajectory (subsampled to num_output_frames, normalized to frame 0) "
                          "instead of a pose string.")
+parser.add_argument("--trajectory_source_fps", type=float, default=None,
+                    help="Stage 2 NPZ source FPS; default probes the paired MP4, never infers it from pose count.")
+parser.add_argument("--trajectory_start_frame", type=int, default=0,
+                    help="Stage 2 source-frame offset when sampling a camera NPZ.")
 args = parser.parse_args()
 
 
@@ -125,6 +129,7 @@ config = OmegaConf.merge(default_config, config)
 
 # Import pipeline AFTER distributed init so causal_model.py sees CleanCode SP infra
 from pipeline import (
+    CameraMemoryInferencePipeline,
     CausalDiffusionInferencePipeline,
     CausalInferencePipeline,
     BidirectionalDiffusionInferencePipeline,
@@ -133,8 +138,17 @@ from pipeline import (
 
 # Initialize pipeline
 is_causal = config.get('causal', True)
+is_memory = config.get("trainer") == "camera_memory_diffusion"
+if is_memory and (args.sp_size != 1 or args.i2v):
+    raise ValueError("Stage 2 memory inference supports sp_size=1 and whole-chunk video/T2V continuation")
+noise_device = torch.device("cpu") if is_memory else device
+latent_spatial_shape = list(config.image_or_video_shape[-3:]) if is_memory else [16, 60, 104]
 
-if hasattr(config, 'denoising_step_list'):
+if is_memory:
+    if not args.checkpoint_path:
+        raise ValueError("Stage 2 memory inference requires --checkpoint_path")
+    pipeline = CameraMemoryInferencePipeline(config, device=device)
+elif hasattr(config, 'denoising_step_list'):
     # Few-step inference
     if is_causal:
         pipeline = CausalInferencePipeline(config, device=device)
@@ -147,7 +161,10 @@ else:
     else:
         pipeline = BidirectionalDiffusionInferencePipeline(config, device=device)
 
-if args.checkpoint_path:
+if is_memory:
+    from wan_utils.checkpoint import load_generator_checkpoint
+    load_generator_checkpoint(pipeline.generator, args.checkpoint_path, use_ema=args.use_ema)
+elif args.checkpoint_path:
     state_dict = torch.load(args.checkpoint_path, map_location="cpu")
     key = 'generator_ema'
     try:
@@ -279,7 +296,7 @@ for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
 
         initial_latent = None
         sampled_noise = torch.randn(
-            [1, args.num_output_frames, 16, 60, 104], device=device, dtype=torch.bfloat16
+            [1, args.num_output_frames, *latent_spatial_shape], device=noise_device, dtype=torch.bfloat16
         )
 
     # Parse camera trajectory if provided
@@ -290,11 +307,20 @@ for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
         # Real sekai trajectory (extrinsic) -> viewmats, normalized to first frame
         import numpy as np
         traj_str = os.path.basename(args.trajectory_npz).replace(".npz", "")
-        viewmats_np = _npz_viewmats(args.trajectory_npz, args.num_output_frames)
-        fx, fy, cx, cy = _load_intrinsics(args.intrinsics)
+        if is_memory:
+            from wan_utils.camera_trajectory import load_stage2_npz_viewmats
+            viewmats_np = load_stage2_npz_viewmats(
+                args.trajectory_npz, args.num_output_frames, config.video_fps,
+                args.trajectory_source_fps, args.trajectory_start_frame)
+        else:
+            viewmats_np = _npz_viewmats(args.trajectory_npz, args.num_output_frames)
+        fx, fy, cx, cy = _load_intrinsics(
+            args.intrinsics or (args.trajectory_npz if is_memory else None))
         Ks_np = np.array([[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]] * len(viewmats_np), dtype=np.float32)
-        viewmats = torch.from_numpy(viewmats_np).unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-        Ks = torch.from_numpy(Ks_np).unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        viewmats = torch.from_numpy(viewmats_np).unsqueeze(0).to(
+            device=noise_device, dtype=torch.float32 if is_memory else torch.bfloat16)
+        Ks = torch.from_numpy(Ks_np).unsqueeze(0).to(
+            device=noise_device, dtype=torch.float32 if is_memory else torch.bfloat16)
     elif trajectory_list:
         traj_str = trajectory_list[idx]
     elif args.trajectory:
@@ -306,8 +332,10 @@ for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
         # Provide via --intrinsics 'fx,fy,cx,cy' or a sekai .npz.
         fx, fy, cx, cy = _load_intrinsics(args.intrinsics)
         Ks_np = np.array([[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]] * len(viewmats_np), dtype=np.float32)
-        viewmats = torch.from_numpy(viewmats_np).unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-        Ks = torch.from_numpy(Ks_np).unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        viewmats = torch.from_numpy(viewmats_np).unsqueeze(0).to(
+            device=noise_device, dtype=torch.float32 if is_memory else torch.bfloat16)
+        Ks = torch.from_numpy(Ks_np).unsqueeze(0).to(
+            device=noise_device, dtype=torch.float32 if is_memory else torch.bfloat16)
 
     # Generate frames
     video, latents = pipeline.inference(
@@ -342,7 +370,7 @@ for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
     traj_suffix = "_" + traj_str.replace("*", "").replace(",", "") if traj_str else ""
     output_path = os.path.join(args.output_folder, f'{prompt[:100]}{traj_suffix}.mp4')
     if not (args.sp_size > 1 and local_rank != 0):
-        write_video(output_path, video[0], fps=16)
+        write_video(output_path, video[0], fps=float(config.video_fps) if is_memory else 16)
     if dist.is_initialized():
         dist.barrier()
 

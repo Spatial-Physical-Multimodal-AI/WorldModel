@@ -6,7 +6,8 @@ import torch
 
 
 cpu = torch.device('cpu')
-gpu = torch.device(f'cuda:{torch.cuda.current_device()}')
+# Resolve the local CUDA device at use time, after distributed initialization.
+gpu = torch.device('cuda')
 gpu_complete_modules = []
 
 

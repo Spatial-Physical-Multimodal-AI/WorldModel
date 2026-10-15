@@ -4,13 +4,14 @@ set -e
 PROJECT_ROOT="$(cd "$(dirname "$0")/../../.."; pwd)"
 cd "$PROJECT_ROOT"
 
+export PYTHONPATH="$PWD/Wan21:$PWD/shared${PYTHONPATH:+:$PYTHONPATH}"
 export NCCL_DEBUG=WARN
 
 # ===== Paths =====
 CONFIG_PATH="${CONFIG_PATH:-Wan21/configs/bidirectional_camera_v2.yaml}"
-CHECKPOINT_PATH="${CHECKPOINT_PATH:-./ckpts/Wan21/Action2V/bidirectional/model.pt}"
+CHECKPOINT_PATH="${CHECKPOINT_PATH:-checkpoints/stage1/model.pt}"
 DATA_PATH="${DATA_PATH:-Wan21/prompts/demos.txt}"
-OUTPUT_FOLDER="${OUTPUT_FOLDER:-output/bidirectional_camera}"
+OUTPUT_FOLDER="${OUTPUT_FOLDER:-outputs/stage1}"
 SP_SIZE="${SP_SIZE:-1}"
 
 # ===== Camera Trajectory =====

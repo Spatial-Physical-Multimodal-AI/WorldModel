@@ -1,234 +1,185 @@
-# Stage 2 设计文档 — 因果长时域世界模型（FOV + 时间双召回记忆）
+# Stage 2：Context-Complementary Memory
 
-本文件记录 **Stage 2** 的设计动机、方法选型与实现细节。Stage 2 在 Stage 1
-（`minwm` 双向相机 SFT，20 个隐变量帧）基础上，将训练目标改为 **240 隐变量帧
-（60 秒）因果世界模型**，并引入 HY-WorldPlay 风格的 **FOV + 时间双召回记忆机制**
-来规避长序列上全注意力不可行的问题。
+## 1. 约束与方法定位
 
----
+Stage 1 是已经训练的双向 Wan 2.1 T2V 1.3B＋PRoPE 生成器。Stage 2 不引入待从头学习的记忆编码器、三维地图网络或大规模 cross-attention 分支，而是改变**上下文选择、可见性与训练样本分布**。生成器参数结构保持不变，Stage 1 检查点严格加载。
 
-## 1. 目标
+旧实现以 FOV 重叠和时间近邻召回历史，思路接近 WorldPlay。CCM 的区别是：一个历史观测的价值不仅取决于它是否相关，还取决于**当前上下文是否已经能解释它**。固定预算不应反复分配给重复的观测。
 
-| 项 | Stage 1（现状） | Stage 2（本文档） |
-|----|----------------|------------------|
-| 帧数 | 20 隐变量帧 | 240 隐变量帧（= 960 视频帧 = 60 s） |
-| 时序建模 | 双向（non-causal） | 因果（causal, 块级下三角注意力） |
-| 相机条件 | PRoPE | PRoPE（不变） |
-| 长序列方案 | 无（短片段） | 记忆窗口 + 因果注意力 |
-| 训练目标 | 双向流匹配 SFT | 因果流匹配（仅当前 chunk 回归） |
+这是一项可验证的研究设计，不是已证明的质量改进。条件核残差、coreset 和截断回放均有先例，不能把组合设计直接宣称为新的数学方法或全球首创。
 
----
+## 2. 记忆描述符与条件残差
 
-## 2. 长度选取依据（不拍脑袋，参照同类方法）
+### 2.1 无参数描述符
 
-综合三篇关键工作（WorldPlay / Infinite-World / SANA-WM）后确定 **240 隐变量帧**：
+一个历史块包含 `P=4` 帧既有 VAE 隐变量，形状为 `(P,16,H,W)`：
 
-| 方法 | 时域长度 | 换算（隐变量帧） |
-|------|---------|------------------|
-| **SANA-WM** | 960 视频帧 @ 16 fps = 60 s | **240**（4× 时域压缩） |
-| **HY-WorldPlay** | 最长 640 视频帧（~40 s） | 最多 ~160（4×） |
-| **Infinite-World** | 1000 帧地平线（多步 AR） | 单步 + 多步 rollout |
-
-结论：分钟级视频生成方法的共识是 **960 视频帧 @ 16 fps = 60 s**。在 Wan VAE
-**4× 时域压缩**下对应 **240 隐变量帧**。因此 Stage 2 的完整轨迹长度取 **240**，
-与 SANA-WM 的 60 秒约定完全一致。
-
-数据侧对应关系：
-
-- **sekai-game-walking**：1800 帧 @ 30 fps（60 s）→ 抽帧到 **960 帧 @ 16 fps** →
-  VAE 编码为 **240 隐变量帧**。
-- **DL3DV-10K**：单场景 ~300 帧（无固定 fps）→ ~75 隐变量帧，短于 240，但记忆窗口
-  只需 `≥ window_frames`，仍可参与训练（作为较短轨迹样本）。
-
-> 训练并不直接吃满 240 帧的完整上下文 —— 而是从完整轨迹中**随机抽取一个
-> 24 隐变量帧的记忆窗口**（见第 3 节），因此 DL3DV 的短轨迹也能被复用。
-
----
-
-## 3. 记忆机制：FOV + 时间双召回（HY-WorldPlay 风格）
-
-长序列 + 全注意力不可行（240 帧的二次注意力显存/计算爆炸）。参照 WorldPlay 的
-记忆公式，训练时只构造一个**固定 24 隐变量帧窗口**，其中：
-
-- **时间记忆（temporal memory）**：当前 chunk 之前的最近 `temporal_context_size = 12` 帧。
-- **空间记忆（spatial memory）**：与当前 chunk **FOV 最重叠**的若干历史 4 帧 chunk
-  （长期地点重访），始终锚定首 chunk `[0,1,2,3]`。
-- **当前 chunk（current）**：最后 `pred_latent_size = 4` 帧，作为回归目标。
-
-窗口大小 = `memory_frames(20) + pred_latent_size(4) = 24`。
-
-### 3.1 FOV 重叠相似度（蒙特卡洛）
-
-在相机周围采样 `n_points=20000` 个球内点（`radius=8.0`，`seed=0`），按水平/垂直 FOV
-（`fov_h=60°`、`fov_v=35°`）判断点是否落入两帧的视锥，以
-
-```
-similarity = |curr_FOV ∩ hist_FOV| / |curr_FOV|
+```text
+appearance = mean_t(z)
+motion     = z[-1] - z[0]
+d          = normalize(flatten(pool_4x4([appearance, motion])))
 ```
 
-度量两帧"看到了多少相同的东西"。由于入库时位姿做了**首帧对齐 + 单位尺度归一化**，
-FOV 重叠退化为纯角度重叠，尺度不变，正好统一 sekai / DL3DV 两种尺度。
+得到 512 维向量。描述符仅用于记忆管理；实际送入生成器的是选中块的**完整隐变量**，不是池化后的向量。没有新增可训练参数，不读取当前目标或未来的真实隐变量。
 
-### 3.2 选择逻辑
+### 2.2 补缺分数
 
-```
-select_memory_window(w2c, current_frame_idx):
-    temporal  = [current-12 .. current-1]           # 12 帧短期上下文
-    spatial   = [0,1,2,3] + 按 FOV 距离最小取 4 帧 chunk（补齐到 8 帧）
-    memory    = temporal ∪ spatial                  # 20 帧
-    current   = [current .. current+4)              # 4 帧
-    return sorted(memory ∪ current)                 # 24 帧
+设已选上下文描述符按行组成 `C`，候选为 `d`：
+
+```text
+r(d | C) = d d^T - d C^T (C C^T + λI)^(-1) C d^T
+score(d) = r(d | C) × p_pose(d, query)
 ```
 
-以 `select_prob=0.8` 概率使用 FOV+时间记忆选择，其余 20% 退化为普通连续窗口
-（正则化，对齐 HY-WorldPlay 的 80/20 划分）。
+`λ=0.05` 避免重复/共线描述符导致病态求逆。`r` 是核岭重建下的条件残差代理量，不是经过标注校准的语义信息量。
 
-### 3.3 为什么需要"记忆时间步"重噪（memory timestep）
+弱相机先验为：
 
-如果记忆帧直接喂**干净的真值**，模型会过度依赖完美上下文，推理时（没有真值）就会
-崩。WorldPlay 的做法是给记忆帧施加**重噪声** `randint(500, 985)`，强制模型从
-"残缺/幻觉的记忆"中召回语义，而当前 chunk 用正常的流匹配调度。对应配置：
-
-```
-memory_timestep_min: 500
-memory_timestep_max: 985
+```text
+p_pose = 0.25 + 0.75 / (1 + normalized_position_distance² + orientation_distance)
 ```
 
-### 3.4 损失只回归当前 chunk
+位置使用相机中心，方向使用相机朝向，尺度来自当前可用历史相机。它不采样空间点，不求视锥交集，也不依赖目标图像。保留下界避免退化为纯相机近邻，但这也可能召回无关的视觉新颖内容，需要质量消融验证。
 
-记忆帧是**上下文而非回归目标**，故流匹配损失用 `memory_mask` 掩掉记忆帧，只对
-最后 `pred_latent_size` 帧求平均：
+贪心加入候选后更新 `C`，因此同一次召回中的不同块也互相去冗余。
 
-```
-loss = flow_matching_loss(flow_pred, target, weight, mask=(~memory_mask))
-```
+## 3. 有界在线记忆
 
----
+默认输入预算：
 
-## 4. 模型与关键代码改动
-
-### 4.1 模型
-
-`Wan21/model/camera_memory_diffusion.py::CameraMemoryDiffusion`，继承
-`CameraCausalDiffusion`，仅重写 `generator_loss`：
-
-1. 正常采样当前 chunk 的流匹配时间步；
-2. `torch.where(memory_mask, mem_timestep, timestep)` 把记忆帧替换为重噪声时间步；
-3. **不启用 teacher forcing**（`clean_x=None, aug_t=None`），单次因果前向；
-4. 损失用 `memory_mask` 掩到当前 chunk。
-
-### 4.2 关键修复：单张量因果前向路径
-
-`CausalWanSelfAttention.forward`（`Wan21/wan/modules/causal_model.py`）原本在
-"非 teacher-forcing、无 kv-cache"分支里写死：
-
-```python
-assert False, "Diffusion Forcing is currently not supported. Only Teacher Forcing is supported."
+```text
+首块 4 帧 + 最近 8 帧 + 补缺召回 8 帧 = 20 帧历史
+20 帧历史 + 4 帧当前预测 = 24 帧模型窗口
 ```
 
-记忆条件化正是需要这条路径（记忆帧 + 当前 chunk 一次性因果前向，无 clean/noisy 拆分）。
-已改为完整的单张量因果注意力路径：`rope_apply` → 补零到 128 的倍数 → `flex_attention`
-（块级因果 mask）→ PRoPE 第二条注意力路径（相机）→ 融合输出。这是 Stage 2 能跑通的
-**最关键改动**。
+CPU 档案最多 16 个块，包含不可淘汰的首块；另有两个最近块。块离开最近队列时进入档案。档案超额时淘汰留一条件残差最小的非首块；同分时保留较早观测。
 
-### 4.3 损失工具修复
+若 `G = D D^T + λI`，每个块的留一残差可由以下式子同时得到：
 
-`shared/algorithms/flow_matching.py::flow_matching_loss` 的 `mask` 参数原先直接
-`loss[mask]`，无法广播尾部单例维度（如 `(B,F,1,1,1)` → `(B,F,C,H,W)`）。已改为
-`mask.broadcast_to(loss.shape)` 后再布尔索引。
-
----
-
-## 5. 数据预处理
-
-`Wan21/scripts/data_preprocessing/build_long_lmdb.py` 与 Stage 1 的逐片段构建不同，
-它存储**整条轨迹**，训练时再按记忆机制切窗。LMDB schema：
-
-| key | shape | dtype | 说明 |
-|-----|-------|-------|------|
-| `latents_{i}_data` | `(F_i, 16, 60, 104)` | fp16 | 变长完整轨迹 |
-| `prompts_{i}_data` | 文本 | str | 逐条 caption |
-| `intrinsics_{i}_data` | `(4,)` | fp32 | `[fx,fy,cx,cy]` 归一化 |
-| `poses_{i}_data` | `(F_i, 7)` | fp32 | `[tx,ty,tz,qx,qy,qz,qw]` w2c |
-| `lengths_{i}_data` | `(1,)` | int32 | `= F_i` |
-
-元数据：`latents_shape=(N,C,H,W)`、`poses_shape=(N,7)`、`lengths_shape=(N,1)` 只存
-固定维度，逐帧长度从 `lengths` 行读回。
-
-相机约定与 Stage 1 完全一致（OpenCV w2c、归一化内参），`build_viewmats_and_Ks`
-在加载时做首帧对齐 + 单位尺度归一化。
-
-```bash
-# sekai -> 240 隐变量帧轨迹
-python Wan21/scripts/data_preprocessing/build_long_lmdb.py --dataset sekai \
-    --data_dir /home/lmy/lmy/datasets/sekai-game-walking/extracted/sekai-game-walking \
-    --csv_path /home/lmy/lmy/datasets/sekai-game-walking/train/sekai-game-walking.csv \
-    --output_dir ./dataset/SekaiLong \
-    --vae_path Wan21/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
-
-# DL3DV -> 整场景轨迹
-python Wan21/scripts/data_preprocessing/build_long_lmdb.py --dataset dl3dv \
-    --data_dir /home/lmy/lmy/datasets/DL3DV \
-    --output_dir ./dataset/DL3DVLong \
-    --vae_path Wan21/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
-
-# 多卡（torchrun）：
-# torchrun --nproc_per_node=8 Wan21/scripts/data_preprocessing/build_long_lmdb.py --dataset sekai ...
+```text
+r_i = 1 / (G^(-1))_ii - λ
 ```
 
----
+一次小矩阵求解代替逐候选重复求解。默认最多计算 17×17 的矩阵。
 
-## 6. 训练配置与启动
+- 隐变量存储：最多 `(16+2)×4=72` 帧，fp16、16×60×104 下为 14,376,960 字节，约 13.71 MiB。
+- 在线检索：只扫描有界档案，计算不随总历史长度增长。
+- 输出视频及相机控制输入不是记忆库；返回整段结果仍需相应的 CPU 空间。
+- 离线训练随机采样一个时间点时，要按顺序重建之前的记忆库，因此**离线样本构造仍随所取历史长度增长**，不能误称为常数成本。
+- 两个回放窗口和当前目标共用一次按时间顺序的 bank 构造，不重复扫描三遍历史；实际送入模型的窗口和检索结果不变。
 
-配置：`Wan21/configs/causal_camera_memory.yaml`；启动脚本：
-`Wan21/scripts/training/run_stage2_causal_camera_memory.sh`。
+实现：[complementary_memory.py](../Wan21/wan_utils/complementary_memory.py)。
 
-关键超参：
+## 4. 尽量保留双向预训练能力
 
-| 配置项 | 值 | 说明 |
-|--------|-----|------|
-| `trainer` | `camera_memory_diffusion` | Stage 2 trainer |
-| `image_or_video_shape` | `[1, 24, 16, 60, 104]` | 24 隐变量帧窗口 |
-| `causal` / `use_camera` | `true` / `true` | 因果 + PRoPE |
-| `teacher_forcing` | `false` | 单张量因果前向 |
-| `num_frame_per_block` | `4` | 因果块粒度 |
-| `memory_frames` | `20` | 记忆帧数 |
-| `temporal_context_size` | `12` | 时间上下文帧数 |
-| `pred_latent_size` | `4` | 当前 chunk 帧数 |
-| `memory_timestep_min/max` | `500` / `985` | 记忆帧重噪区间 |
-| `model_kwargs.timestep_shift` | `5.0` | 与 Stage 1 一致 |
+历史不是需要逐块重新预测的目标。将它改成全块因果内部结构会增加不必要的适配难度。CCM 使用：
 
-```bash
-# 8 卡训练；AUTO_GPU=1 自动选卡
-bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh
+| 查询所在区域 | 可读取的键 |
+|--------------|------------|
+| 历史前缀 | 全部已选择历史，不能读取当前/未来目标 |
+| 当前预测块 | 全部历史及本预测块 |
+| 后续预测块（若调用底层多块接口） | 历史与不晚于本块的预测块 |
+
+每个预测块内部保持双向。训练常规路径只包含一个目标块，外层生成过程逐块自回归。
+
+选中块按原帧号排序，再映射到紧凑的局部时间位置，不把几十秒的真实帧号直接外推到训练未覆盖的 RoPE 范围。真实帧号用于记忆管理与回放替换；PRoPE 使用对应的真实相机条件。这种局部重排本身不是与 WorldPlay 的差异点，差异主要是上下文条件化的选择准则和有界管理。
+
+相机归一化也以实际模型窗口为单位。设所选窗口 w2c 为 `E_i`，先做 `E'_i = E_i × E_0^(-1)`，再用该窗口 `max_i ||t'_i||` 统一缩放所有平移，旋转不变；零位移窗口不缩放。这与 Stage 1 对一个短样本的处理等价。不能先用整条轨迹的最大位移归一化后切窗，否则后面尚未用到的运动会缩小当前条件。
+
+数据集保留原始相机用于在线选择；普通/回放窗口分别归一化，冷启动在截取实际长度后归一化，推理也只使用当前窗口。相机在 FP32 下归一化，之后才转模型精度。OpenCV 的 `+X` 右、`+Y` 下、`+Z` 前指相机局部轴；world-to-camera 平移不是相机中心，中心为 `-Rᵀt`，不能通过改平移符号“纠正”前后方向。
+
+注意力掩码缓存键包含分辨率、前缀长度、块大小和 teacher-forcing 模式；启动阶段不同长度之间不能复用错误掩码。padding 键不能被真实 token 读取，padding 查询只保留自环以避免空行。
+
+记忆路径单独使用动态形状、完整图的融合 FlexAttention，掩码边界作为张量而非会随前缀变化的 Python 闭包常量。这样避免冷启动/回放切换耗尽 Dynamo 图缓存后回退到物化完整注意力矩阵；没有通过调大全局重编译上限掩盖问题。
+
+实现：[causal_model.py](../Wan21/wan/modules/causal_model.py)、[wan_wrapper.py](../Wan21/wan_utils/wan_wrapper.py)。
+
+## 5. 训练分布
+
+### 5.1 流匹配与历史增强
+
+```text
+x_t(current) = (1-σ_t) x_0 + σ_t ε
+target_flow  = ε - x_0
+loss         = mean(weight(t) × (predicted_flow - target_flow)²)
 ```
 
----
+损失只计算当前 4 帧，历史流预测不受直接回归监督。
 
-## 7. 新增/改动文件清单
+时间步及损失权重查表保持 fp32；训练不采样权重为零的精确终点。否则 bf16 会把接近 1000 的多个时间步都舍入到 1000，出现整块损失和梯度为零的无效更新。推理仍可从 `σ=1` 的纯噪声开始。
 
-| 文件 | 说明 |
-|------|------|
-| `Wan21/wan_utils/memory.py` | FOV + 时间双召回记忆（NumPy 移植） |
-| `Wan21/wan_utils/dataset.py` | 新增 `CameraMemoryLMDBDataset` + `build_viewmats_and_Ks` |
-| `Wan21/scripts/data_preprocessing/build_long_lmdb.py` | 长轨迹 LMDB 构建（变长完整序列） |
-| `Wan21/model/camera_memory_diffusion.py` | `CameraMemoryDiffusion`（记忆时间步 + 损失掩码） |
-| `Wan21/model/__init__.py` | 注册 `CameraMemoryDiffusion` |
-| `Wan21/wan_trainer/camera_memory_diffusion.py` | Stage 2 trainer |
-| `Wan21/wan_trainer/__init__.py` | 注册 `CameraMemoryDiffusionTrainer` |
-| `Wan21/wan_train.py` | 训练入口 dispatch 新增分支 |
-| `Wan21/configs/causal_camera_memory.yaml` | Stage 2 配置 |
-| `Wan21/scripts/training/run_stage2_causal_camera_memory.sh` | Stage 2 启动脚本 |
-| `Wan21/wan/modules/causal_model.py` | 单张量因果前向路径（关键修复） |
-| `shared/algorithms/flow_matching.py` | mask 广播修复 |
+- 历史块噪声：`σ ~ U(0, 0.15)`。
+- 最近两块：`σ ~ U(0, 0.08)`。
+- 25% 的样本使用完全干净历史。
+- 首块始终保持干净。
+- 推理历史噪声为 0.03，首块同样为零；同一 chunk 的去噪迭代固定历史噪声。
 
----
+这与旧的 500–985 高噪声记忆训练不同。高噪声可能迫使模型忽略高频细节，本方案将强误差主要交给真实生成历史回放提供。
 
-## 8. 已验证（冒烟测试）
+### 5.2 冷启动
 
-- `CameraMemoryLMDBDataset.__getitem__` 返回 `clean_latent (24,16,60,104)`、
-  `viewmats (24,4,4)`、`Ks (24,3,3)`、`memory_mask (24,)`（20 True + 4 False）。
-- 构建脚本端到端产出 2 条 240 隐变量帧轨迹。
-- `CameraMemoryDiffusion.generator_loss` 在 GPU 上前向 + 反向通过，loss 与梯度范数
-  有限（无 NaN）。
-- 测试代码与临时 LMDB 已清理（用户要求不保留冒烟测试代码）。
+15% 的批次从轨迹起点截取 0/4/8/12/16 帧历史，再预测下一块。训练与推理均允许短于 20 帧的真实前缀，不用重复帧或虚假历史补满窗口。零前缀训练覆盖 T2V 的首块生成。
+
+### 5.3 两块截断生成回放
+
+对当前目标 `t`，数据集同时返回 `t-8` 和 `t-4` 两个预测块的合法历史窗口：
+
+1. 从噪声生成 `t-8:t-4`，只使用其更早历史。
+2. 按真实帧号替换第二个窗口中对应的历史，再生成 `t-4:t`。
+3. 将两块生成结果替换到当前窗口中实际出现的位置。
+4. 对 `t:t+4` 的真实目标做流匹配反向传播。
+
+回放在 `no_grad` 下运行，不保留长链计算图。不同 FSDP rank 同步选择回放/冷启动模式，避免前向次数不一致造成集合通信死锁。
+
+默认第 1000 步后逐渐启用回放，第 3000 步达到非冷启动批次的 25%。每块默认 8 个采样步；文本 CFG 使用与正式配置一致的 guidance scale。训练和部署共用 [memory_sampling.py](../Wan21/wan_utils/memory_sampling.py)。
+
+默认 CFG 下，一次回放产生 `2 块 × 8 步 × 2 次 CFG 前向 = 32` 个无梯度前向；计入 15% 冷启动和 25% 条件回放概率后，平均每个 microbatch 增加 6.8 个前向。它节省的是展开反向图的显存，不是消除了采样成本。
+
+**局限：** 这是两块局部回放，不是全历史 on-policy 训练。更早的档案仍来自真实视频，数据集的检索决定也先由真实历史构造。它能暴露局部误差，但无法证明生成记忆库在一分钟后的分布偏差已经解决。8 步回放与 30 步部署的数值精度也不同。
+
+### 5.4 时间跨度课程
+
+默认轨迹前缀上限按 `32→64→124` 递增，optimizer step 边界为 `0/1000/3000`，主目标为 30.8125 秒播放。模型窗口始终最多 24 帧；增加的是目标时间点、可用历史跨度与淘汰次数。60 秒留作后续扩展实验。
+
+每档建立完整时域池和辅助池。完整池长度不小于 horizon，最后一档额外要求真实定帧率视频；辅助池保留足以支持 20 帧历史＋两块回放＋目标的短轨迹，以及没有真实时间标注的 DL3DV。两池非空时按 1:1 交替，辅助池为空时全部取完整池；交替状态跨 epoch 延续且保持各 rank 的迭代数一致。这样不会因 DL3DV 偏短而全部丢弃它，也不会让短轨迹主导长时域训练。
+
+辅助轨迹的有效 horizon 显式记录为 `P×floor(min(F,H)/P)`。样本携带 requested/effective horizon 与时基标识，训练日志报告有效长度均值和真实完整时域比例，不把短片段静默计为 30 秒。完整课程覆盖在加载大模型前校验，任意一档没有完整池样本即报错。
+
+默认一半的非冷启动目标从实际 horizon 最后四分之一采样，其余仍覆盖全部合法目标。完整 124 档的尾段目标起点为 96–120，包含最后一个可预测块；这是增加长历史训练暴露率，不是扩大注意力窗口。
+
+采样器将当前 horizon 随样本索引传入 worker，避免修改主进程 Dataset 后 worker 仍停留在初始阶段。多 worker 预取可能让边界附近的少量 batch 使用前一 horizon；它们仍是合法的历史窗口。
+
+训练默认两次真实梯度累积，8 卡×每卡 1×累积 2＝总 batch 16。累积中间步不做梯度同步，最后一步同步后裁剪并更新。
+
+实现：[dataset.py](../Wan21/wan_utils/dataset.py)、[camera_memory_diffusion.py](../Wan21/model/camera_memory_diffusion.py)、[Trainer](../Wan21/wan_trainer/camera_memory_diffusion.py)。
+
+## 6. 推理契约
+
+[CameraMemoryInferencePipeline](../Wan21/pipeline/camera_memory_inference.py) 与训练使用同一记忆库及采样器：
+
+- 每次仅生成一个 4 帧块，生成完成后才入库；当前/未来真实 latent 不参与选择。
+- 不使用旧的长 KV-cache 推理分支，不将全历史送入生成器。
+- 输入相机必须覆盖 seed 和所有目标帧；当前支持单样本、块对齐的视频 seed 或 T2V，不支持单帧 I2V。
+- 每个实际历史＋目标窗口使用与 Stage 1 相同的首帧对齐和单位平移尺度；相机 bank 不按完整未来轨迹预先归一化。
+- NPZ 控制按源 FPS 与训练视频 FPS 采样；源 FPS 从配对 MP4 读取或显式提供，不从位姿数量猜测。默认内参来自同一个 NPZ，位置不够时拒绝而不是重复补帧。
+- 低噪声历史和预测噪声使用各自时间步。
+- 按顺序连续使用 VAE 缓存解码，完整序列前后清空缓存。
+- `fov`、`recent` 仅作为同协议消融；FOV 对照不具有有界历史扫描成本。
+
+124 个隐变量帧对应 493 个视频帧，16 FPS 下为 30.8125 秒；240 帧对应 59.8125 秒。长度计算与循环不崩溃只是工程验证，不是画面稳定性证据。
+
+## 7. 数据与实验
+
+使用 Stage 2 连续长轨迹窗口；默认至少 32 个隐变量帧，即 125 个输入视频帧，才能容纳 20 帧历史、两块回放和一个目标块。首阶段短片段库不能替代长轨迹库。
+
+预处理与训练共用 [配置](../Wan21/configs/causal_camera_memory.yaml)。最大输入视频帧数从 `4×max(horizon_frames)-3` 派生，最短轨迹从 `memory_frames+(replay_chunks+1)×pred_latent_size` 派生，FPS 使用 `video_fps`。共享校验、覆盖报告与采样器位于 [stage2_data.py](../Wan21/wan_utils/stage2_data.py)。
+
+Stage 2 编码分辨率从相同配置的 latent 尺寸乘 8 派生，冲突在编码前报错。训练预检检查块预算、噪声/课程参数、记录字节数及相机；`--check_records` 增加逐记录有限值检查。模块导入不初始化 CUDA，latent 训练不加载 VAE；不要把预检成本与一次正式训练混淆。
+
+Sekai 按真实源 FPS 抽取固定 16 FPS，再切成最多 493 视频帧的连续窗口；超长序列不加速，末窗口向尾部对齐，避免只使用前半段。每行 LMDB 保存 `temporal` JSON，记录真实/目标 FPS、源帧数、窗口首尾索引、有效视频帧数、采样模式与 source_id，跨 rank 和数据集合并均保留并校验。数据划分必须保持同一原视频/场景及其重叠窗口在同一侧。DL3DV 的源 FPS 显式为 null，只声明图像顺序；旧的无时基库需重建。
+
+默认 124 latent 实际为 493 帧、30.8125 秒播放。可选的 240 latent 扩展对应 59.8125 秒；严格不少于 60 秒需 244 latent / 973 视频帧及相应真实源长度，不能靠重复帧、降低视频速度或只修改课程数字实现。
+
+预处理入口、运行命令、对照矩阵与 30 秒评估协议统一放在 [README](../README.md)，避免出现两套不一致的实验参数。应固定场景划分和生成控制，分别测量检索准则、历史回放与跨度课程，重点报告尾部质量、回访一致性、失效比例和实际系统开销。
+
+如果完整方案没有在相同预算下优于 FOV/局部上下文，或者代价明显超过收益，应如实保留负结果。不能用“零新参数”“固定窗口”或短冒烟结果替代长期质量结论。

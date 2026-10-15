@@ -37,6 +37,6 @@ use_camera: true
 model_kwargs:
   timestep_shift: 5.0
   use_camera: True
-data_path: ./dataset/V2/data
+data_path: data/processed/stage1/combined/data
 teacher_forcing: false
 grad_accum_steps: 1

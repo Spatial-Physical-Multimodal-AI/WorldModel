@@ -1,205 +1,240 @@
-"""Camera-controlled **memory** AR diffusion trainer (Stage 2 long-horizon).
+"""Stage 2 trainer with strict Stage 1 initialization and real gradient accumulation."""
 
-Standalone trainer that swaps:
-1. Model: CameraMemoryDiffusion (causal + camera + WorldPlay-style memory recall)
-2. Dataset: CameraMemoryLMDBDataset (provides viewmats/Ks + memory_mask over a
-   fixed-size [memory_frames + pred_latent_size] window)
-3. train_one_step: passes viewmats/Ks and memory_mask to generator_loss
-
-All other logic (save, train loop, FSDP, EMA) inherited from the base Trainer.
-"""
-
+from contextlib import nullcontext
 import gc
-import logging
+import os
+from pathlib import Path
+import time
 
-from wan_utils.dataset import cycle, CameraMemoryLMDBDataset
-from wan_utils.misc import set_seed
-import torch.distributed as dist
 from omegaconf import OmegaConf
 import torch
+import torch.distributed as dist
 import wandb
-from wan_utils.distributed import EMA_FSDP, barrier, fsdp_wrap, fsdp_state_dict, launch_distributed_job, get_fsdp_process_group, get_sp_data_sampler, get_sp_seed_offset
 
-from wan_trainer.ar_diffusion import Trainer as _Base
+from wan_utils.checkpoint import load_generator_checkpoint
+from wan_utils.dataset import CameraMemoryLMDBDataset
+from wan_utils.distributed import (
+    EMA_FSDP, fsdp_state_dict, fsdp_wrap, get_fsdp_process_group,
+    get_sp_data_sampler, launch_distributed_job,
+)
+from wan_utils.misc import set_seed
+from wan_utils.stage2_data import HorizonSampler, report_coverage, validate_training_config
 
 
-class Trainer(_Base):
+class Trainer:
     def __init__(self, config):
         self.config = config
         self.step = 0
-
+        validate_training_config(config)
+        if not Path(config.generator_ckpt).is_file():
+            raise FileNotFoundError(f"Stage 2 requires a Stage 1 checkpoint: {config.generator_ckpt}")
+        self.accumulation = int(config.grad_accum_steps)
+        self.horizon_frames = list(config.horizon_frames)
+        self.horizon_steps = list(config.horizon_steps)
+        self.dataset = CameraMemoryLMDBDataset(
+            config.data_path, memory_frames=config.memory_frames,
+            temporal_context_size=config.temporal_context_size, pred_latent_size=config.pred_latent_size,
+            memory_strategy=config.memory_strategy, bank_capacity=config.memory_bank_capacity,
+            memory_ridge=config.memory_ridge, include_replay=True,
+            replay_chunks=config.replay_chunks, include_bootstrap=True,
+            horizon_tail_probability=config.horizon_tail_probability)
+        try:
+            self.eligible_indices = self.dataset.validate_curriculum(config)
+        except ValueError:
+            self.dataset.close()
+            raise
+        if int(os.environ.get("RANK", 0)) == 0:
+            report_coverage(self.dataset, config, self.eligible_indices)
+        self.dtype = torch.bfloat16 if config.mixed_precision else torch.float32
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-
-        launch_distributed_job(sp_size=getattr(config, "sp_size", 1))
-        from model import CameraMemoryDiffusion
-        self._CameraMemoryDiffusion = CameraMemoryDiffusion
-        fsdp_pg = get_fsdp_process_group()
-        global_rank = dist.get_rank()
-
-        self.dtype = torch.bfloat16 if config.mixed_precision else torch.float32
-        self.device = torch.cuda.current_device()
-        self.is_main_process = global_rank == 0
-        self.causal = config.causal
+        launch_distributed_job(sp_size=1)
+        rank = dist.get_rank()
+        self.is_main_process = rank == 0
+        self.device = torch.device("cuda", torch.cuda.current_device())
         self.disable_wandb = config.disable_wandb
-
-        if config.seed == 0:
-            random_seed = torch.randint(0, 10000000, (1,), device=self.device)
-            dist.broadcast(random_seed, src=0)
-            config.seed = random_seed.item()
-
-        set_seed(config.seed + get_sp_seed_offset())
-
-        if self.is_main_process and not self.disable_wandb:
-            wandb.login(host=config.wandb_host, key=config.wandb_key)
-            wandb.init(
-                config=OmegaConf.to_container(config, resolve=True),
-                name=config.config_name,
-                entity=config.wandb_entity,
-                project=config.wandb_project,
-                dir=config.wandb_save_dir
-            )
-
-        self.output_path = config.logdir
-
+        set_seed(config.seed)
+        from model.camera_memory_diffusion import CameraMemoryDiffusion
         self.model = CameraMemoryDiffusion(config, device=self.device)
+        load_generator_checkpoint(self.model.generator, config.generator_ckpt)
+        if self.is_main_process:
+            print(f"Strictly loaded Stage 1 generator: {config.generator_ckpt}", flush=True)
+        group = get_fsdp_process_group()
         self.model.generator = fsdp_wrap(
-            self.model.generator,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.generator_fsdp_wrap_strategy,
-            process_group=fsdp_pg
-        )
+            self.model.generator, sharding_strategy=config.sharding_strategy,
+            mixed_precision=config.mixed_precision, wrap_strategy=config.generator_fsdp_wrap_strategy,
+            process_group=group)
         self.model.text_encoder = fsdp_wrap(
-            self.model.text_encoder,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
-            process_group=fsdp_pg
-        )
-
-        if not config.no_visualize or config.load_raw_video:
-            self.model.vae = self.model.vae.to(
-                device=self.device, dtype=torch.bfloat16 if config.mixed_precision else torch.float32)
-
+            self.model.text_encoder, sharding_strategy=config.sharding_strategy,
+            mixed_precision=config.mixed_precision, wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
+            process_group=group)
+        self.model.generator.train()
+        self.model.text_encoder.eval()
+        set_seed(config.seed + rank)
         self.generator_optimizer = torch.optim.AdamW(
-            [param for param in self.model.generator.parameters() if param.requires_grad],
-            lr=config.lr, betas=(config.beta1, config.beta2), weight_decay=config.weight_decay
-        )
-
-        dataset = CameraMemoryLMDBDataset(config.data_path)
-        self.dataset = dataset
-        sampler = get_sp_data_sampler(dataset, shuffle=True, drop_last=True)
-        dataloader = torch.utils.data.DataLoader(
-            dataset, batch_size=config.batch_size, sampler=sampler,
-            num_workers=8, pin_memory=True, persistent_workers=True,
-            prefetch_factor=4)
-        if dist.get_rank() == 0:
-            print("DATASET SIZE %d" % len(dataset))
-        self.dataloader = cycle(dataloader)
-
-        rename_param = (
-            lambda name: name.replace("_fsdp_wrapped_module.", "")
-            .replace("_checkpoint_wrapped_module.", "")
-            .replace("_orig_mod.", "")
-        )
-        self.name_to_trainable_params = {}
-        for n, p in self.model.generator.named_parameters():
-            if not p.requires_grad:
-                continue
-            self.name_to_trainable_params[rename_param(n)] = p
-        ema_weight = config.ema_weight
+            [parameter for parameter in self.model.generator.parameters() if parameter.requires_grad],
+            lr=config.lr, betas=(config.beta1, config.beta2), weight_decay=config.weight_decay)
         self.generator_ema = None
-        if (ema_weight is not None) and (ema_weight > 0.0):
-            self.generator_ema = EMA_FSDP(self.model.generator, decay=ema_weight)
-
-        if getattr(config, "generator_ckpt", False):
-            print(f"Loading pretrained generator from {config.generator_ckpt}")
-            state_dict = torch.load(config.generator_ckpt, map_location="cpu")
-            if "generator" in state_dict:
-                state_dict = state_dict["generator"]
-                fixed = {}
-                for k, v in state_dict.items():
-                    if k.startswith("model._fsdp_wrapped_module."):
-                        k = k.replace("model._fsdp_wrapped_module.", "model.", 1)
-                    fixed[k] = v
-                state_dict = fixed
-            elif "model" in state_dict:
-                state_dict = state_dict["model"]
-            elif "generator_ema" in state_dict:
-                gen_sd = state_dict["generator_ema"]
-                fixed = {}
-                for k, v in gen_sd.items():
-                    if k.startswith("model._fsdp_wrapped_module."):
-                        k = k.replace("model._fsdp_wrapped_module.", "model.", 1)
-                    fixed[k] = v
-                state_dict = fixed
-            self.model.generator.load_state_dict(state_dict, strict=True)
-
-        if self.step < config.ema_start_step:
-            self.generator_ema = None
-
-        self.max_grad_norm = 10.0
-        self.previous_time = None
-        self.delta_mean = None
-        self.rtf_ema_ratio = getattr(self.config, "rtf_ema_ratio", 0.9)
-        self.eval_interval = getattr(self.config, "eval_interval", 0)
-        self.eval_frames = getattr(self.config, "eval_num_output_frames", 21)
-        self.eval_init = getattr(self.config, "eval_num_init_frames", 3)
-        self.rtf_single_gpu_batch = getattr(self.config, "rtf_single_gpu_batch", 1)
-        self.given_first_chunk = getattr(self.config, "given_first_chunk", True)
-
-    def train_one_step(self, batch):
-        self.log_iters = 1
-
-        if self.step % 20 == 0:
-            torch.cuda.empty_cache()
-
-        text_prompts = batch["prompts"]
-        clean_latent = batch["clean_latent"].to(device=self.device, dtype=self.dtype)
-
-        viewmats = batch["viewmats"].to(device=self.device, dtype=self.dtype)
-        Ks = batch["Ks"].to(device=self.device, dtype=self.dtype)
-        memory_mask = batch["memory_mask"].to(device=self.device)
-
-        batch_size = len(text_prompts)
-        image_or_video_shape = list(self.config.image_or_video_shape)
-        image_or_video_shape[0] = batch_size
-
-        with torch.no_grad():
-            conditional_dict = self.model.text_encoder(text_prompts=text_prompts)
-            if not getattr(self, "unconditional_dict", None):
-                unconditional_dict = self.model.text_encoder(
-                    text_prompts=[self.config.negative_prompt] * batch_size)
-                unconditional_dict = {k: v.detach() for k, v in unconditional_dict.items()}
-                self.unconditional_dict = unconditional_dict
-            else:
-                unconditional_dict = self.unconditional_dict
-
-        generator_loss, log_dict = self.model.generator_loss(
-            image_or_video_shape=image_or_video_shape,
-            conditional_dict=conditional_dict,
-            unconditional_dict=unconditional_dict,
-            clean_latent=clean_latent,
-            initial_latent=None,
-            viewmats=viewmats,
-            Ks=Ks,
-            memory_mask=memory_mask,
-        )
-        self.generator_optimizer.zero_grad()
-        generator_loss.backward()
-        generator_grad_norm = self.model.generator.clip_grad_norm_(self.max_grad_norm)
-        self.generator_optimizer.step()
-
-        self.step += 1
-
+        self.max_grad_norm = getattr(config, "max_grad_norm", 1.0)
+        self.output_path = config.logdir
+        self.sampler = get_sp_data_sampler(self.dataset, shuffle=True, drop_last=False)
+        workers = int(getattr(config, "num_workers", 4))
+        worker_options = {"persistent_workers": True, "prefetch_factor": 2} if workers > 0 else {}
+        self.loader = torch.utils.data.DataLoader(
+            self.dataset, batch_size=config.batch_size,
+            sampler=HorizonSampler(
+                self.sampler, self.current_horizon, self.eligible_indices, config.seed,
+                auxiliary_indices=self.dataset.auxiliary_indices,
+                sequence_lengths=self.dataset.sequence_lengths, chunk_size=config.pred_latent_size),
+            num_workers=workers, pin_memory=True, drop_last=True, **worker_options)
+        if len(self.loader) == 0:
+            raise ValueError("not enough samples for one per-rank batch")
+        self.dataloader = self._batches()
         if self.is_main_process and not self.disable_wandb:
-            wandb.log({
-                "generator_loss": generator_loss.item(),
-                "generator_grad_norm": generator_grad_norm.item(),
-            }, step=self.step)
+            wandb.init(config=OmegaConf.to_container(config, resolve=True), name=config.config_name,
+                       project=config.wandb_project, dir=config.wandb_save_dir or None)
 
-        if self.step % self.config.gc_interval == 0:
-            if dist.get_rank() == 0:
-                logging.info("DistGarbageCollector: Running GC.")
-            gc.collect()
+    def current_horizon(self):
+        stage = max(index for index, step in enumerate(self.horizon_steps) if step <= self.step)
+        return int(self.horizon_frames[stage])
+
+    def _batches(self):
+        epoch = 0
+        while True:
+            self.sampler.set_epoch(epoch)
+            yield from self.loader
+            epoch += 1
+
+    def _training_choices(self):
+        start = self.config.replay_start_step
+        ramp = max(1, self.config.replay_ramp_steps)
+        probability = self.config.replay_probability * min(1.0, max(0.0, (self.step - start) / ramp))
+        choice = torch.tensor([0, self.config.memory_frames], dtype=torch.int64, device=self.device)
+        if self.is_main_process:
+            if torch.rand((), device=self.device) < self.config.bootstrap_probability:
+                choice[1] = self.config.pred_latent_size * torch.randint(
+                    self.config.memory_frames // self.config.pred_latent_size, (), device=self.device)
+            else:
+                choice[0] = torch.rand((), device=self.device) < probability
+        # FSDP ranks must execute the same number of replay forward passes.
+        dist.broadcast(choice, src=0)
+        return bool(choice[0].item()), (None if choice[1] == self.config.memory_frames else int(choice[1].item()))
+
+    def train_one_step(self):
+        horizon = self.current_horizon()
+        self.generator_optimizer.zero_grad(set_to_none=True)
+        use_replay, bootstrap_prefix = self._training_choices()
+        loss_sum = torch.zeros((), device=self.device)
+        sigma_sum = torch.zeros((), device=self.device)
+        frame_sum = torch.zeros((), device=self.device)
+        effective_sum = torch.zeros((), device=self.device)
+        full_sum = torch.zeros((), device=self.device)
+        for micro_step in range(self.accumulation):
+            batch = next(self.dataloader)
+            tensors = {
+                name: value.to(self.device, dtype=self.dtype if name.endswith("latent") else value.dtype)
+                for name, value in batch.items() if isinstance(value, torch.Tensor)
+                and (not name.startswith("replay_") or use_replay)
+                and (not name.startswith("bootstrap_") or bootstrap_prefix is not None)
+            }
+            prompts = list(batch["prompts"])
+            for index in range(len(prompts)):
+                if torch.rand((), device=self.device) < self.config.condition_dropout:
+                    prompts[index] = self.config.negative_prompt
+            with torch.no_grad():
+                conditional = self.model.text_encoder(text_prompts=prompts)
+                unconditional = (self.model.text_encoder(
+                    text_prompts=[self.config.negative_prompt] * len(prompts))
+                    if use_replay and self.config.guidance_scale != 1 else {})
+            sync = (nullcontext() if micro_step == self.accumulation - 1
+                    else self.model.generator.no_sync())
+            with sync:
+                loss, metrics = self.model.generator_loss(
+                    image_or_video_shape=list(tensors["clean_latent"].shape),
+                    conditional_dict=conditional, unconditional_dict=unconditional,
+                    clean_latent=tensors["clean_latent"], viewmats=tensors["viewmats"], Ks=tensors["Ks"],
+                    memory_mask=tensors["memory_mask"], frame_indices=tensors["frame_indices"],
+                    replay_dict=tensors, use_replay=use_replay,
+                    bootstrap_prefix_frames=bootstrap_prefix)
+                finite = torch.isfinite(loss).to(torch.int32)
+                dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+                if not finite.item():
+                    raise FloatingPointError("non-finite Stage 2 training loss")
+                (loss / self.accumulation).backward()
+            loss_sum += loss.detach() / self.accumulation
+            sigma_sum += metrics["memory_sigma"] / self.accumulation
+            target_frame = (loss.new_tensor(bootstrap_prefix) if bootstrap_prefix is not None
+                            else tensors["frame_indices"][:, -self.config.pred_latent_size].float().mean())
+            frame_sum += target_frame / self.accumulation
+            if bootstrap_prefix is None:
+                effective_sum += tensors["effective_horizon"].float().mean() / self.accumulation
+                full_sum += ((tensors["effective_horizon"] == tensors["requested_horizon"])
+                             & tensors["timed_video"]).float().mean() / self.accumulation
+            else:
+                effective_sum += (bootstrap_prefix + self.config.pred_latent_size) / self.accumulation
+        grad_norm = self.model.generator.clip_grad_norm_(self.max_grad_norm)
+        if not torch.isfinite(grad_norm):
+            raise FloatingPointError("non-finite Stage 2 generator gradients")
+        self.generator_optimizer.step()
+        self.step += 1
+        if self.config.ema_weight and self.step >= self.config.ema_start_step:
+            if self.generator_ema is None:
+                self.generator_ema = EMA_FSDP(self.model.generator, decay=self.config.ema_weight)
+            else:
+                self.generator_ema.update(self.model.generator)
+        dist.all_reduce(loss_sum)
+        dist.all_reduce(sigma_sum)
+        dist.all_reduce(frame_sum)
+        dist.all_reduce(effective_sum)
+        dist.all_reduce(full_sum)
+        metrics = {
+            "generator_loss": loss_sum.item() / dist.get_world_size(),
+            "generator_grad_norm": grad_norm.item(),
+            "memory_sigma": sigma_sum.item() / dist.get_world_size(),
+            "replay": int(use_replay), "horizon_frames": horizon,
+            "target_frame_mean": frame_sum.item() / dist.get_world_size(),
+            "effective_horizon_mean": effective_sum.item() / dist.get_world_size(),
+            "timed_full_horizon_fraction": full_sum.item() / dist.get_world_size(),
+            "prefix_frames": metrics["prefix_frames"],
+        }
+        if self.is_main_process:
+            print(f"step={self.step} loss={metrics['generator_loss']:.6f} "
+                  f"grad_norm={metrics['generator_grad_norm']:.6f} "
+                  f"horizon={metrics['horizon_frames']} target_frame={metrics['target_frame_mean']:.1f} "
+                  f"effective_horizon={metrics['effective_horizon_mean']:.1f} "
+                  f"timed_full={metrics['timed_full_horizon_fraction']:.2f} "
+                  f"replay={int(use_replay)}", flush=True)
+            if not self.disable_wandb:
+                wandb.log(metrics, step=self.step)
+        return metrics
+
+    def save(self):
+        state = {"generator": fsdp_state_dict(self.model.generator), "step": self.step,
+                 "config": OmegaConf.to_container(self.config, resolve=True)}
+        if self.generator_ema is not None:
+            state["generator_ema"] = self.generator_ema.full_state_dict(self.model.generator)
+        if self.is_main_process:
+            folder = Path(self.output_path) / f"checkpoint_model_{self.step:06d}"
+            folder.mkdir(parents=True, exist_ok=True)
+            temporary = folder / "model.pt.tmp"
+            torch.save(state, temporary)
+            os.replace(temporary, folder / "model.pt")
+
+    def train(self):
+        max_steps = int(getattr(self.config, "max_steps", 0))
+        try:
+            while max_steps == 0 or self.step < max_steps:
+                started = time.monotonic()
+                self.train_one_step()
+                if not self.config.no_save and self.step % self.config.log_iters == 0:
+                    self.save()
+                if self.step % self.config.gc_interval == 0:
+                    gc.collect()
+                if self.is_main_process and not self.disable_wandb:
+                    wandb.log({"per iteration time": time.monotonic() - started}, step=self.step)
+            if not self.config.no_save and self.step % self.config.log_iters:
+                self.save()
+        finally:
+            self.dataset.close()
+            if dist.is_initialized():
+                dist.destroy_process_group()

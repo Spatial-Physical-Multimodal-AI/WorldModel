@@ -2,6 +2,7 @@ from .bidirectional_diffusion_inference import BidirectionalDiffusionInferencePi
 from .bidirectional_inference import BidirectionalInferencePipeline
 from .causal_diffusion_inference import CausalDiffusionInferencePipeline
 from .causal_inference import CausalInferencePipeline
+from .camera_memory_inference import CameraMemoryInferencePipeline
 from .self_forcing_training import SelfForcingTrainingPipeline
 from .bidirectional_training import BidirectionalTrainingPipeline
 __all__ = [
@@ -9,6 +10,7 @@ __all__ = [
     "BidirectionalInferencePipeline",
     "CausalDiffusionInferencePipeline",
     "CausalInferencePipeline",
+    "CameraMemoryInferencePipeline",
     "SelfForcingTrainingPipeline",
     "BidirectionalTrainingPipeline"
 ]

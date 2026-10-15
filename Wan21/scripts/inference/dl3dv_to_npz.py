@@ -13,8 +13,8 @@ This script performs the exact same conversion used by `build_dl3dv_lmdb.py`:
 
 Usage:
     python Wan21/scripts/inference/dl3dv_to_npz.py \
-        --transforms_json /path/to/scene/transforms.json \
-        --output /tmp/dl3dv_scene.npz \
+        --transforms_json data/raw/DL3DV/1K/<scene_id>/transforms.json \
+        --output outputs/dl3dv_scene.npz \
         [--max_frames 77]
 """
 

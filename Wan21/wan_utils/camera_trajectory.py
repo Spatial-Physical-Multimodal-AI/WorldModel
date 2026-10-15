@@ -3,28 +3,29 @@
 All poses are w2c (world-to-camera) OpenCV convention, matching the training
 pipeline (build_worldplaygen_lmdb.py: c2w -> w2c via np.linalg.inv).
 
-Trajectory string format (each step = 0.08 unit translation or 3° rotation):
+Trajectory string format (each step = 0.08 unit translation or 9° rotation):
   w*N  -- move forward  (+Z in camera local frame)
   s*N  -- move backward (-Z)
   a*N  -- move left     (-X)
   d*N  -- move right    (+X)
   u*N  -- move up       (-Y, OpenCV Y-down)
   dn*N -- move down     (+Y)
-  j*N  -- yaw left      (rotate around Y, positive)
-  l*N  -- yaw right     (rotate around Y, negative)
-  i*N  -- pitch up      (rotate around X, negative)
-  k*N  -- pitch down    (rotate around X, positive)
+  j*N  -- yaw left      (rotate around Y, negative)
+  l*N  -- yaw right     (rotate around Y, positive)
+  i*N  -- pitch up      (rotate around X, positive)
+  k*N  -- pitch down    (rotate around X, negative)
 
 Example: "w*19" -> 20-frame forward dolly (1 identity + 19 steps).
 Chain segments: "w*10,d*9", "w*9,j*10"
 """
 
 import re
+from pathlib import Path
 import numpy as np
 import torch
 
 _STEP = 0.08
-_ROT_STEP = np.radians(9.0)  # 3.0 degrees per latent frame
+_ROT_STEP = np.radians(9.0)
 
 
 def _rot_x(theta):
@@ -103,6 +104,67 @@ def parse_trajectory(traj_str: str) -> np.ndarray:
     for i, c2w in enumerate(c2w_list):
         viewmats[i] = np.linalg.inv(c2w)
     return viewmats
+
+
+def normalize_viewmats(viewmats: np.ndarray) -> np.ndarray:
+    """Use the training convention: first-camera alignment and unit displacement."""
+    viewmats = np.asarray(viewmats, dtype=np.float32)
+    if (viewmats.ndim != 3 or viewmats.shape[1:] != (4, 4)
+            or len(viewmats) == 0 or not np.isfinite(viewmats).all()):
+        raise ValueError("camera trajectory must be a finite non-empty (T,4,4) array")
+    c2w = np.linalg.inv(viewmats)
+    origin_inverse = np.linalg.inv(c2w[0])
+    aligned = np.array([origin_inverse @ camera for camera in c2w])
+    normalized = np.linalg.inv(aligned).astype(np.float32)
+    scale = float(np.linalg.norm(normalized[:, :3, 3], axis=1).max())
+    if scale > 1e-6:
+        normalized[:, :3, 3] /= scale
+    return normalized
+
+
+def normalize_viewmats_tensor(viewmats: torch.Tensor) -> torch.Tensor:
+    """Normalize each actual model window in FP32, using the Stage 1 convention."""
+    if viewmats.ndim != 4 or viewmats.shape[-2:] != (4, 4) or viewmats.shape[1] == 0:
+        raise ValueError("camera windows must have shape (B,T,4,4) with T > 0")
+    matrices = viewmats.float()
+    if not torch.isfinite(matrices).all():
+        raise ValueError("camera windows must be finite")
+    aligned = matrices @ torch.linalg.inv(matrices[:, :1])
+    translation = aligned[:, :, :3, 3]
+    scale = torch.linalg.vector_norm(translation, dim=-1).amax(dim=1)[:, None, None]
+    aligned[:, :, :3, 3] = torch.where(
+        scale > 1e-6, translation / scale.clamp_min(1e-6), translation)
+    return aligned
+
+
+def load_stage2_npz_viewmats(npz_path, num_latents, video_fps, source_fps=None, start_frame=0):
+    """Use the preprocessing time grid instead of speeding the whole NPZ into one output."""
+    from wan_utils.stage2_data import fixed_fps_indices
+
+    if type(num_latents) is not int or num_latents < 1 or type(start_frame) is not int or start_frame < 0:
+        raise ValueError("num_latents must be positive and start_frame must be nonnegative integers")
+    path = Path(npz_path)
+    with np.load(path, allow_pickle=False) as data:
+        extrinsic = np.asarray(data["extrinsic"], dtype=np.float32)
+    if (extrinsic.ndim != 3 or extrinsic.shape[1:] != (4, 4)
+            or not np.isfinite(extrinsic).all()):
+        raise ValueError("camera NPZ must contain finite (T,4,4) extrinsic matrices")
+    if source_fps is None:
+        import av
+
+        video_path = path.with_suffix(".mp4")
+        if not video_path.is_file():
+            raise ValueError("camera NPZ has no paired MP4; specify --trajectory_source_fps explicitly")
+        with av.open(str(video_path)) as container:
+            rate = container.streams.video[0].average_rate
+            if rate is None:
+                raise ValueError("paired MP4 has no valid average frame rate")
+            source_fps = float(rate)
+    video_frames = 4 * num_latents - 3
+    indices = fixed_fps_indices(len(extrinsic) - start_frame, video_frames, source_fps, video_fps)
+    if len(indices) != video_frames:
+        raise ValueError("camera NPZ is too short for the requested output duration; do not repeat poses")
+    return extrinsic[start_frame + indices[::4]]
 
 
 def make_camera_tensors(traj_str: str,

@@ -13,7 +13,7 @@ from wan_utils.wan_wrapper import WanDiffusionWrapper
 
 
 class CameraCausalDiffusion(CausalDiffusion):
-    def _initialize_models(self, args, device):
+    def _initialize_models(self, args, device, need_vae=True):
         self.generator = WanDiffusionWrapper(
             **getattr(args, "model_kwargs", {}), is_causal=True
         )
@@ -24,8 +24,9 @@ class CameraCausalDiffusion(CausalDiffusion):
         self.text_encoder = WanTextEncoder()
         self.text_encoder.requires_grad_(False)
 
-        self.vae = WanVAEWrapper()
-        self.vae.requires_grad_(False)
+        if need_vae:
+            self.vae = WanVAEWrapper()
+            self.vae.requires_grad_(False)
 
         self.scheduler = self.generator.get_scheduler()
         self.scheduler.timesteps = self.scheduler.timesteps.to(device)

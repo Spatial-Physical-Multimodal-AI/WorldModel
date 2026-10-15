@@ -11,7 +11,7 @@ seed: 0
 wandb_host: https://api.wandb.ai
 wandb_key: <your_wandb_key>
 wandb_entity: <your_wandb_entity>
-wandb_project: causal_camera_memory
+wandb_project: complementary_camera_memory
 sharding_strategy: hybrid_full
 lr: 2.0e-06
 beta1: 0.0
@@ -37,15 +37,33 @@ use_camera: true
 model_kwargs:
   timestep_shift: 5.0
   use_camera: True
-data_path: ./dataset/long/data
+generator_ckpt: checkpoints/stage1/8000/model.pt
+data_path: data/processed/stage2/combined/data
 teacher_forcing: false
 noise_augmentation_max_timestep: 0
-# WorldPlay-style memory: memory frames get heavy noise randint(500,985) so the model
-# learns to recall imperfect memory; current chunk uses the normal flow-matching schedule.
-memory_timestep_min: 500
-memory_timestep_max: 985
-# Memory window = memory_frames (20) + pred_latent_size (4) = 24 latent frames.
+memory_strategy: complementary
 memory_frames: 20
-temporal_context_size: 12
+temporal_context_size: 8
 pred_latent_size: 4
-grad_accum_steps: 1
+memory_bank_capacity: 16
+memory_ridge: 0.05
+memory_sigma_max: 0.15
+recent_sigma_max: 0.08
+clean_memory_prob: 0.25
+inference_memory_sigma: 0.03
+sampling_steps: 30
+bootstrap_probability: 0.15
+replay_chunks: 2
+replay_denoising_steps: 8
+replay_start_step: 1000
+replay_ramp_steps: 2000
+replay_probability: 0.25
+horizon_frames: [32, 64, 124]
+horizon_steps: [0, 1000, 3000]
+video_fps: 16.0
+horizon_tail_probability: 0.5
+condition_dropout: 0.1
+grad_accum_steps: 2
+num_workers: 4
+max_grad_norm: 1.0
+max_steps: 0

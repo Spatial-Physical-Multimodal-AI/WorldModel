@@ -12,6 +12,9 @@ from scipy.spatial.transform import Rotation
 from scipy.spatial.transform import Rotation
 
 from wan_utils.memory import select_memory_window, make_points_local
+from wan_utils.complementary_memory import select_complementary_window, select_complementary_windows
+from wan_utils.camera_trajectory import normalize_viewmats
+from wan_utils.stage2_data import data_requirements, validate_temporal_metadata
 
 
 class TextDataset(Dataset):
@@ -401,7 +404,7 @@ class CameraLatentLMDBDataset(LatentLMDBDataset):
         }
 
 
-def build_viewmats_and_Ks(intrinsics, poses):
+def build_viewmats_and_Ks(intrinsics, poses, *, normalize=True):
     """Build 4x4 w2c view matrices and 3x3 intrinsics from raw poses.
 
     Called at dataset load time (in ``CameraLatentLMDBDataset.__getitem__``).
@@ -425,21 +428,8 @@ def build_viewmats_and_Ks(intrinsics, poses):
         viewmats[i, :3, 3] = [tx, ty, tz]
         viewmats[i, 3, 3] = 1.0
 
-    # Normalize: align all poses to first frame
-    c2w = np.linalg.inv(viewmats)
-    C0_inv = np.linalg.inv(c2w[0])
-    c2w_aligned = np.array([C0_inv @ C for C in c2w])
-    viewmats = np.linalg.inv(c2w_aligned).astype(np.float32)
-
-    # Scale-normalize translation to unit magnitude. sekai extrinsics are already
-    # normalized (|t| <= 1), but DL3DV transform_matrix is in meters (relative
-    # displacement ~5-10 m). Meter-scale translation blows up PRoPE's projective
-    # encoding (P = lift(K) @ viewmats) and produces NaN loss. Normalizing the
-    # trajectory to unit max displacement unifies both datasets on a common scale.
-    t = viewmats[:, :3, 3]
-    scale = float(np.linalg.norm(t, axis=1).max())
-    if scale > 1e-6:
-        viewmats[:, :3, 3] /= scale
+    if normalize:
+        viewmats = normalize_viewmats(viewmats)
 
     K = np.array([[fx, 0, cx],
                   [0, fy, cy],
@@ -450,15 +440,14 @@ def build_viewmats_and_Ks(intrinsics, poses):
 
 
 class CameraMemoryLMDBDataset(Dataset):
-    """Stage 2 long-horizon dataset: full-length latents + FOV/time memory selection.
+    """Stage 2 trajectories with strictly historical, fixed-budget memory windows.
 
     Unlike ``CameraLatentLMDBDataset`` (which returns fixed short clips), this dataset
-    stores **variable-length full sequences** (sekai 60s / 240 latent frames; DL3DV
-    whole scenes) and, at load time, applies the WorldPlay / HY-WorldPlay memory
-    mechanism:
+    stores variable-length continuous trajectory windows (Sekai up to 124 latent
+    frames by default, shorter DL3DV scenes) and selects context at load time:
 
       1. pick a random ``current_frame_idx`` (multiple of ``pred_latent_size``);
-      2. select memory via FOV+time dual recall (``wan_utils.memory.select_memory_window``);
+      2. replay an online complementary bank over the historical prefix;
       3. return a **fixed-size** window ``[memory_frames + pred_latent_size]`` so the
          batch stacks regardless of the underlying sequence length.
 
@@ -484,11 +473,14 @@ class CameraMemoryLMDBDataset(Dataset):
     """
 
     def __init__(self, data_path: str, max_pair: int = int(1e8),
-                 memory_frames: int = 20, temporal_context_size: int = 12,
+                 memory_frames: int = 20, temporal_context_size: int = 8,
                  pred_latent_size: int = 4, fov_h_deg: float = 60.0,
                  fov_v_deg: float = 35.0, n_fov_points: int = 20000,
                  fov_radius: float = 8.0, memory_seed: int = 0,
-                 select_prob: float = 0.8):
+                 select_prob: float = 0.8, memory_strategy: str = "complementary",
+                 bank_capacity: int = 16, memory_ridge: float = 0.05,
+                 include_replay: bool = False, replay_chunks: int = 1,
+                 include_bootstrap: bool = False, horizon_tail_probability: float = 0.0):
         self.memory_frames = memory_frames
         self.temporal_context_size = temporal_context_size
         self.pred_latent_size = pred_latent_size
@@ -496,13 +488,32 @@ class CameraMemoryLMDBDataset(Dataset):
         self.fov_h_deg = fov_h_deg
         self.fov_v_deg = fov_v_deg
         self.select_prob = select_prob
+        if memory_strategy not in ("complementary", "fov", "recent"):
+            raise ValueError(f"Unknown memory strategy: {memory_strategy}")
+        self.memory_strategy = memory_strategy
+        self.bank_capacity = bank_capacity
+        self.memory_ridge = memory_ridge
+        self.include_replay = include_replay
+        if replay_chunks < 1:
+            raise ValueError("replay_chunks must be positive")
+        self.replay_chunks = replay_chunks
+        self.include_bootstrap = include_bootstrap
+        if not 0 <= horizon_tail_probability <= 1:
+            raise ValueError("horizon_tail_probability must lie in [0,1]")
+        self.horizon_tail_probability = horizon_tail_probability
         # Precompute the Monte-Carlo point cloud once (shared across samples/workers).
-        self.points_local = make_points_local(n_fov_points, fov_radius, memory_seed)
+        self.points_local = (make_points_local(n_fov_points, fov_radius, memory_seed)
+                             if memory_strategy == "fov" else None)
 
         if os.path.isfile(os.path.join(data_path, "data.mdb")):
             self._sharded = False
             self.env = lmdb.open(data_path, readonly=True, lock=False,
                                  readahead=False, meminit=False)
+            with self.env.begin() as txn:
+                has_lengths = txn.get(b"lengths_shape") is not None
+            if not has_lengths:
+                self.env.close()
+                raise ValueError("Stage 2 requires a trajectory LMDB with lengths, not Stage 1 clips")
             self.latents_shape = get_array_shape_from_lmdb(self.env, 'latents')
             self.prompts_shape = get_array_shape_from_lmdb(self.env, 'prompts')
             self.intrinsics_shape = get_array_shape_from_lmdb(self.env, 'intrinsics')
@@ -526,6 +537,11 @@ class CameraMemoryLMDBDataset(Dataset):
                     continue
                 env = lmdb.open(sub, readonly=True, lock=False,
                                 readahead=False, meminit=False)
+                with env.begin() as txn:
+                    has_lengths = txn.get(b"lengths_shape") is not None
+                if not has_lengths:
+                    env.close()
+                    raise ValueError(f"Stage 2 shard has no trajectory lengths: {sub}")
                 sid = len(self.envs)
                 self.envs.append(env)
                 ls = get_array_shape_from_lmdb(env, 'latents')
@@ -541,9 +557,112 @@ class CameraMemoryLMDBDataset(Dataset):
             self.n_samples = len(self.index)
 
         self.max_pair = max_pair
+        self.sequence_lengths = []
+        self.temporal_metadata = []
+        try:
+            self._scan_metadata()
+        except (ValueError, UnicodeError, lmdb.Error):
+            self.close()
+            raise
+        self.sequence_lengths = np.asarray(self.sequence_lengths, dtype=np.int64)
+
+    def _scan_metadata(self):
+        environments = self.envs if self._sharded else [self.env]
+        for env in environments:
+            shapes = {name: get_array_shape_from_lmdb(env, name)
+                      for name in ("latents", "prompts", "intrinsics", "poses", "lengths")}
+            count = shapes["lengths"][0]
+            if (len(shapes["latents"]) != 4 or shapes["latents"][1] != 16
+                    or shapes["prompts"] != (count,) or shapes["intrinsics"] != (count, 4)
+                    or shapes["poses"] != (count, 7) or shapes["lengths"] != (count, 1)
+                    or shapes["latents"][0] != count):
+                raise ValueError(f"invalid Stage 2 LMDB shapes in {env.path()}: {shapes}")
+        for index in range(len(self)):
+            if self._sharded:
+                shard, local = self.index[index]
+                env, spatial = self.envs[shard], self._spatial_shapes[shard]
+            else:
+                env, local, spatial = self.env, index, self.spatial_shape
+            # LMDB buffers let the size check avoid copying or scanning latent payloads.
+            with env.begin(buffers=True) as txn:
+                raw_length = txn.get(f"lengths_{local}_data".encode())
+                if raw_length is None or len(raw_length) != 4:
+                    raise ValueError(f"{env.path()}/sample {local}: missing or invalid int32 length")
+                length = int(np.frombuffer(raw_length, dtype=np.int32)[0])
+                if length < self.window_frames:
+                    raise ValueError(f"trajectory {index} is shorter than the memory window")
+                for name, size in (("latents", length * int(np.prod(spatial)) * 2),
+                                   ("poses", length * 7 * 4), ("intrinsics", 4 * 4)):
+                    value = txn.get(f"{name}_{local}_data".encode())
+                    if value is None or len(value) != size:
+                        raise ValueError(f"{env.path()}/sample {local}: missing or wrong-sized {name}")
+                    if name != "latents":
+                        array = np.frombuffer(value, np.float32)
+                        if not np.isfinite(array).all():
+                            raise ValueError(f"{env.path()}/sample {local}: non-finite {name}")
+                        if name == "intrinsics" and np.any(array[:2] <= 0):
+                            raise ValueError(f"{env.path()}/sample {local}: non-positive focal length")
+                        if name == "poses" and not np.allclose(
+                                np.linalg.norm(array.reshape(length, 7)[:, 3:], axis=1), 1, atol=1e-3):
+                            raise ValueError(f"{env.path()}/sample {local}: invalid camera quaternion")
+                prompt = txn.get(f"prompts_{local}_data".encode())
+                if prompt is None:
+                    raise ValueError(f"{env.path()}/sample {local}: missing prompt")
+                bytes(prompt).decode("utf-8")
+                raw_timing = txn.get(f"temporal_{local}_data".encode())
+                self.sequence_lengths.append(length)
+                self.temporal_metadata.append(
+                    None if raw_timing is None else validate_temporal_metadata(bytes(raw_timing), length))
 
     def __len__(self):
         return min(self.n_samples, self.max_pair)
+
+    def close(self):
+        for env in self.envs if self._sharded else [self.env]:
+            env.close()
+
+    def validate_records(self):
+        for index in range(len(self)):
+            latents, _, intrinsics, poses = self._read_sample(index)
+            if not np.isfinite(latents).all():
+                raise ValueError(f"trajectory {index}: non-finite latents")
+            if np.any(intrinsics[:2] <= 0):
+                raise ValueError(f"trajectory {index}: non-positive focal length")
+            if not np.allclose(np.linalg.norm(poses[:, 3:], axis=1), 1, atol=1e-3):
+                raise ValueError(f"trajectory {index}: invalid camera quaternion")
+        print(f"Verified all latent/camera contents in {len(self)} Stage 2 records", flush=True)
+
+    def validate_curriculum(self, config):
+        fps, minimum, _ = data_requirements(config)
+        spatial_shapes = self._spatial_shapes if self._sharded else [self.spatial_shape]
+        expected = tuple(config.image_or_video_shape[-3:])
+        if not spatial_shapes or any(tuple(shape) != expected for shape in spatial_shapes):
+            raise ValueError(f"Stage 2 LMDB spatial dimensions must match training {expected}")
+        if not len(self):
+            raise ValueError("Stage 2 training dataset is empty")
+        for index, timing in enumerate(self.temporal_metadata):
+            if timing is None:
+                raise ValueError(
+                    f"trajectory {index} has no temporal metadata; rebuild Stage 2 LMDB "
+                    "with run_stage2_preprocessing.sh before training")
+            if not np.isclose(timing["target_fps"], fps, rtol=0, atol=1e-6):
+                raise ValueError(f"trajectory {index} FPS {timing['target_fps']} != training FPS {fps}")
+        timed = np.array([timing["sampling"] == "fixed_fps" for timing in self.temporal_metadata])
+        eligible = {}
+        self.auxiliary_indices = {}
+        for horizon in config.horizon_frames:
+            mask = self.sequence_lengths >= max(minimum, horizon)
+            if horizon == max(config.horizon_frames):
+                mask &= timed
+            eligible[horizon] = np.flatnonzero(mask)
+            self.auxiliary_indices[horizon] = np.flatnonzero((self.sequence_lengths >= minimum) & ~mask)
+            if not len(eligible[horizon]):
+                raise ValueError(
+                    f"no eligible trajectories for horizon={horizon} "
+                    f"({(4 * horizon - 3) / fps:.4f}s playback); maximum stored length="
+                    f"{self.sequence_lengths.max()}, timed videos={int(timed.sum())}. "
+                    "Add sufficiently long fixed-FPS videos or explicitly reduce the training curriculum.")
+        return eligible
 
     def _read_sample(self, idx):
         """Read one full-length sample -> (latents (F,C,H,W), prompt, intrinsics (4,), poses (F,7))."""
@@ -579,58 +698,107 @@ class CameraMemoryLMDBDataset(Dataset):
         return latents, prompts, intrinsics, poses
 
     def __getitem__(self, idx):
+        horizon = None
+        requested_horizon = None
+        if isinstance(idx, tuple):
+            if len(idx) == 3:
+                idx, requested_horizon, horizon = idx
+            else:
+                idx, horizon = idx
         latents, prompts, intrinsics, poses = self._read_sample(idx)
-        viewmats, Ks = build_viewmats_and_Ks(intrinsics, poses)
+        viewmats, Ks = build_viewmats_and_Ks(intrinsics, poses, normalize=False)
         T = len(viewmats)
         W = self.window_frames
 
-        if T < W:
-            # Too short to hold a full memory window; this should be filtered out at
-            # preprocessing time (min sequence length >= W + pred_latent_size).
+        horizon = T if horizon is None else horizon
+        requested_horizon = horizon if requested_horizon is None else requested_horizon
+        if horizon > requested_horizon:
+            raise ValueError("effective horizon cannot exceed the requested curriculum horizon")
+        if horizon > T:
+            raise ValueError(f"trajectory {idx} has {T} latent frames, cannot satisfy horizon={horizon}")
+        first_target = self.memory_frames + (
+            self.replay_chunks if self.include_replay else 1) * self.pred_latent_size
+        minimum = first_target + self.pred_latent_size
+        if horizon < minimum:
             raise RuntimeError(
-                f"Sample {idx} has {T} latent frames < window {W}; "
+                f"Sample {idx} has horizon {horizon} < required {minimum}; "
                 "filter short clips during preprocessing.")
 
-        # Randomly pick a current chunk. `select_prob` of the time select FOV+temporal
-        # memory; otherwise use a plain contiguous window (regularization, mirrors
-        # HY-WorldPlay's 80/20 split).
-        if random.random() < self.select_prob:
-            max_index = T - self.pred_latent_size
-            current_frame_idx = random.randrange(
-                W, max_index + 1, self.pred_latent_size)
-            sel = select_memory_window(
-                viewmats, current_frame_idx,
-                memory_frames=self.memory_frames,
-                temporal_context_size=self.temporal_context_size,
-                pred_latent_size=self.pred_latent_size,
-                points_local=self.points_local,
-                fov_h_deg=self.fov_h_deg,
-                fov_v_deg=self.fov_v_deg,
-            )
+        last_target = (horizon // self.pred_latent_size - 1) * self.pred_latent_size
+        if self.horizon_tail_probability > 0 and random.random() < self.horizon_tail_probability:
+            tail_start = ((3 * horizon // 4 + self.pred_latent_size - 1)
+                          // self.pred_latent_size * self.pred_latent_size)
+            first_target = max(first_target, min(last_target, tail_start))
+        current_frame_idx = random.randrange(first_target, last_target + 1, self.pred_latent_size)
+        if self.include_replay and self.memory_strategy == "complementary":
+            targets = list(range(current_frame_idx - self.replay_chunks * self.pred_latent_size,
+                                 current_frame_idx + 1, self.pred_latent_size))
+            windows = select_complementary_windows(
+                latents, viewmats, targets, self.memory_frames, self.temporal_context_size,
+                self.pred_latent_size, self.bank_capacity, self.memory_ridge)
+            sel = np.asarray(windows[-1], dtype=np.int64)
+            replay = np.asarray(windows[:-1], dtype=np.int64)
         else:
-            sel = list(range(W))
-
-        # Guard against degenerate selection (should not happen for T >= W).
-        if len(sel) != W:
-            raise RuntimeError(
-                f"Memory selection produced {len(sel)} != {W} frames for sample {idx}.")
-
-        sel = np.array(sel, dtype=np.int64)
-        latents = latents[sel]
-        viewmats = viewmats[sel]
-        Ks = Ks[sel]
+            sel = self._select_window(latents, viewmats, current_frame_idx)
+            replay = None
 
         # memory_mask: True = memory/context frame, False = current chunk.
         memory_mask = np.ones(W, dtype=bool)
         memory_mask[W - self.pred_latent_size:] = False
 
-        return {
+        sample = {
             "prompts": prompts,
-            "clean_latent": torch.tensor(latents, dtype=torch.float32),
-            "viewmats": torch.tensor(viewmats, dtype=torch.float32),
-            "Ks": torch.tensor(Ks, dtype=torch.float32),
+            "clean_latent": torch.tensor(latents[sel], dtype=torch.float32),
+            "viewmats": torch.tensor(normalize_viewmats(viewmats[sel]), dtype=torch.float32),
+            "Ks": torch.tensor(Ks[sel], dtype=torch.float32),
             "memory_mask": torch.tensor(memory_mask, dtype=torch.bool),
+            "frame_indices": torch.tensor(sel, dtype=torch.long),
+            "requested_horizon": torch.tensor(requested_horizon, dtype=torch.long),
+            "effective_horizon": torch.tensor(horizon, dtype=torch.long),
+            "timed_video": torch.tensor(
+                self.temporal_metadata[idx] is not None
+                and self.temporal_metadata[idx]["sampling"] == "fixed_fps", dtype=torch.bool),
         }
+        if self.include_replay:
+            if replay is None:
+                replay = np.stack([
+                    self._select_window(latents, viewmats, current)
+                    for current in range(current_frame_idx - self.replay_chunks * self.pred_latent_size,
+                                         current_frame_idx, self.pred_latent_size)
+                ])
+            sample.update({
+                "replay_latent": torch.tensor(latents[replay], dtype=torch.float32),
+                "replay_viewmats": torch.tensor(
+                    np.stack([normalize_viewmats(viewmats[indices]) for indices in replay]),
+                    dtype=torch.float32),
+                "replay_Ks": torch.tensor(Ks[replay], dtype=torch.float32),
+                "replay_frame_indices": torch.tensor(replay, dtype=torch.long),
+            })
+        if self.include_bootstrap:
+            sample.update({
+                "bootstrap_latent": torch.tensor(latents[:W], dtype=torch.float32),
+                "bootstrap_viewmats": torch.tensor(viewmats[:W], dtype=torch.float32),
+                "bootstrap_Ks": torch.tensor(Ks[:W], dtype=torch.float32),
+            })
+        return sample
+
+    def _select_window(self, latents, viewmats, current):
+        if self.memory_strategy == "complementary":
+            selected = select_complementary_window(
+                latents, viewmats, current, self.memory_frames, self.temporal_context_size,
+                self.pred_latent_size, self.bank_capacity, self.memory_ridge)
+        elif self.memory_strategy == "fov":
+            selected = select_memory_window(
+                normalize_viewmats(viewmats[:current + self.pred_latent_size]),
+                current, self.memory_frames, self.temporal_context_size,
+                self.pred_latent_size, self.points_local, self.fov_h_deg, self.fov_v_deg)
+        else:
+            selected = list(range(current - self.memory_frames, current + self.pred_latent_size))
+        if (len(selected) != self.window_frames or len(set(selected)) != self.window_frames
+                or selected[-self.pred_latent_size:] != list(range(current, current + self.pred_latent_size))
+                or any(index >= current for index in selected[:self.memory_frames])):
+            raise RuntimeError("memory selection must contain historical context followed by exactly one target chunk")
+        return np.asarray(selected, dtype=np.int64)
 
 
 def cycle(dl):

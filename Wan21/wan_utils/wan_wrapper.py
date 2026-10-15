@@ -1,4 +1,5 @@
 import types
+from pathlib import Path
 from typing import List, Optional
 import torch
 from torch import nn
@@ -9,6 +10,9 @@ from wan.modules.model import WanModel, RegisterTokens, GanAttentionBlock
 from wan.modules.vae import _video_vae
 from wan.modules.t5 import umt5_xxl
 from wan.modules.causal_model import CausalWanModel
+
+
+PRETRAINED_ROOT = Path(__file__).resolve().parents[2] / "checkpoints" / "pretrained"
 
 
 class WanTextEncoder(torch.nn.Module):
@@ -22,12 +26,12 @@ class WanTextEncoder(torch.nn.Module):
             device=torch.device('cpu')
         ).eval().requires_grad_(False)
         self.text_encoder.load_state_dict(
-            torch.load("Wan21/wan_models/Wan2.1-T2V-1.3B/models_t5_umt5-xxl-enc-bf16.pth",
+            torch.load(PRETRAINED_ROOT / "Wan2.1-T2V-1.3B" / "models_t5_umt5-xxl-enc-bf16.pth",
                        map_location='cpu', weights_only=False)
         )
 
         self.tokenizer = HuggingfaceTokenizer(
-            name="Wan21/wan_models/Wan2.1-T2V-1.3B/google/umt5-xxl/", seq_len=512, clean='whitespace')
+            name=str(PRETRAINED_ROOT / "Wan2.1-T2V-1.3B" / "google" / "umt5-xxl"), seq_len=512, clean='whitespace')
 
     @property
     def device(self):
@@ -66,7 +70,7 @@ class WanVAEWrapper(torch.nn.Module):
 
         # init model
         self.model = _video_vae(
-            pretrained_path="Wan21/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth",
+            pretrained_path=str(PRETRAINED_ROOT / "Wan2.1-T2V-1.3B" / "Wan2.1_VAE.pth"),
             z_dim=16,
         ).eval().requires_grad_(False)
 
@@ -126,9 +130,9 @@ class WanDiffusionWrapper(torch.nn.Module):
 
         if is_causal:
             self.model = CausalWanModel.from_pretrained(
-                f"Wan21/wan_models/{model_name}/", local_attn_size=local_attn_size, sink_size=sink_size)
+                str(PRETRAINED_ROOT / model_name), local_attn_size=local_attn_size, sink_size=sink_size)
         else:
-            self.model = WanModel.from_pretrained(f"Wan21/wan_models/{model_name}/")
+            self.model = WanModel.from_pretrained(str(PRETRAINED_ROOT / model_name))
         self.model.eval()
 
         # For non-causal diffusion, all frames share the same timestep
@@ -232,9 +236,15 @@ class WanDiffusionWrapper(torch.nn.Module):
         cache_start: Optional[int] = None,
         viewmats: Optional[torch.Tensor] = None,
         Ks: Optional[torch.Tensor] = None,
-        prope_kv_cache: Optional[List[dict]] = None
+        prope_kv_cache: Optional[List[dict]] = None,
+        memory_prefix_frames: Optional[int] = None,
     ) -> torch.Tensor:
         prompt_embeds = conditional_dict["prompt_embeds"]
+        memory_kwargs = {}
+        if memory_prefix_frames is not None:
+            if self.uniform_timestep or kv_cache is not None or clean_x is not None or classify_mode:
+                raise ValueError("memory prefix attention requires a causal model without KV cache or teacher forcing")
+            memory_kwargs["memory_prefix_frames"] = memory_prefix_frames
 
         # [B, F] -> [B]
         if self.uniform_timestep:
@@ -298,6 +308,7 @@ class WanDiffusionWrapper(torch.nn.Module):
                         seq_len=seq_len,
                         viewmats=viewmats,
                         Ks=Ks,
+                        **memory_kwargs,
                     ).permute(0, 2, 1, 3, 4)
 
         pred_x0 = self._convert_flow_pred_to_x0(

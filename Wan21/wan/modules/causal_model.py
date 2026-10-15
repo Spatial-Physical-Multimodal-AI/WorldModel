@@ -8,7 +8,7 @@ from .model import (
     MLPProj,
     sinusoidal_embedding_1d
 )
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention as torch_flex_attention
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from torch.nn.attention.flex_attention import BlockMask
 from diffusers.models.modeling_utils import ModelMixin
@@ -58,10 +58,15 @@ def _require_cleancode_infra(context: str = ""):
 # see https://github.com/pytorch/pytorch/issues/133254
 # change to default for other models
 flex_attention = torch.compile(
-    flex_attention,
+    torch_flex_attention,
     dynamic=False,
     mode="default"
 )
+
+
+@torch.compile(dynamic=True, fullgraph=True)
+def memory_flex_attention(query, key, value, block_mask):
+    return torch_flex_attention(query, key, value, block_mask=block_mask)
 
 
 
@@ -137,6 +142,7 @@ class CausalWanSelfAttention(nn.Module):
         viewmats=None,
         Ks=None,
         prope_kv_cache=None,
+        memory_attention=False,
     ):
         r"""
         Args:
@@ -195,6 +201,7 @@ class CausalWanSelfAttention(nn.Module):
                 k_p = sequence_model_parallel_all_to_all_4D(k_p, scatter_dim=2, gather_dim=1)
                 v_p = sequence_model_parallel_all_to_all_4D(v_p, scatter_dim=2, gather_dim=1)
 
+        attention_fn = memory_flex_attention if memory_attention else flex_attention
         is_tf = False
         sp_world_size = 0
         per_rank_half = 0
@@ -280,7 +287,7 @@ class CausalWanSelfAttention(nn.Module):
                     dim=1
                 )
 
-                x = flex_attention(
+                x = attention_fn(
                     query=padded_roped_query.transpose(2, 1),
                     key=padded_roped_key.transpose(2, 1),
                     value=padded_v.transpose(2, 1),
@@ -300,7 +307,7 @@ class CausalWanSelfAttention(nn.Module):
                     else:
                         padded_q_p, padded_k_p, padded_v_p = q_p, k_p, v_p
 
-                    x_prope = flex_attention(
+                    x_prope = attention_fn(
                         query=padded_q_p.transpose(2, 1),
                         key=padded_k_p.transpose(2, 1),
                         value=padded_v_p.transpose(2, 1),
@@ -351,7 +358,7 @@ class CausalWanSelfAttention(nn.Module):
                 else:
                     padded_roped_query, padded_roped_key, padded_v = roped_query, roped_key, v
 
-                x = flex_attention(
+                x = attention_fn(
                     query=padded_roped_query.transpose(2, 1),
                     key=padded_roped_key.transpose(2, 1),
                     value=padded_v.transpose(2, 1),
@@ -371,7 +378,7 @@ class CausalWanSelfAttention(nn.Module):
                     else:
                         padded_q_p, padded_k_p, padded_v_p = q_p, k_p, v_p
 
-                    x_prope = flex_attention(
+                    x_prope = attention_fn(
                         query=padded_q_p.transpose(2, 1),
                         key=padded_k_p.transpose(2, 1),
                         value=padded_v_p.transpose(2, 1),
@@ -542,7 +549,8 @@ class CausalWanAttentionBlock(nn.Module):
         cache_start=None,
         viewmats=None,
         Ks=None,
-        prope_kv_cache=None
+        prope_kv_cache=None,
+        memory_attention=False,
     ):
         r"""
         Args:
@@ -565,7 +573,8 @@ class CausalWanAttentionBlock(nn.Module):
                 self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2),
                 seq_lens, grid_sizes,
                 freqs, block_mask, kv_cache, current_start, cache_start,
-                viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache)
+                viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache,
+                memory_attention=memory_attention)
             x = x + y * e[2].squeeze(2)
 
             # cross-attention & ffn function
@@ -586,7 +595,8 @@ class CausalWanAttentionBlock(nn.Module):
                 (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2),
                 seq_lens, grid_sizes,
                 freqs, block_mask, kv_cache, current_start, cache_start,
-                viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache)
+                viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache,
+                memory_attention=memory_attention)
 
             # with amp.autocast(dtype=torch.float32):
             x = x + (y.unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * e[2]).flatten(1, 2)
@@ -771,9 +781,33 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.gradient_checkpointing = False
 
         self.block_mask = None
+        self._block_mask_key = None
 
         self.num_frame_per_block = 1
         self.independent_first_frame = False
+
+    @staticmethod
+    def _prepare_memory_attn_mask(device, num_frames, frame_seqlen, prefix_frames,
+                                  num_frame_per_block):
+        if not 0 <= prefix_frames < num_frames:
+            raise ValueError("memory prefix must precede at least one prediction frame")
+        total = num_frames * frame_seqlen
+        prefix = prefix_frames * frame_seqlen
+        block = num_frame_per_block * frame_seqlen
+        padded = math.ceil(total / 128) * 128
+        # Tensor bounds keep changing prefix lengths out of Dynamo's Python guards.
+        bounds = torch.tensor([total, prefix, block], device=device, dtype=torch.int64)
+
+        def attention_mask(b, h, q_idx, kv_idx):
+            total_tokens, prefix_tokens, block_tokens = bounds[0], bounds[1], bounds[2]
+            prefix_query = (q_idx < prefix_tokens) & (kv_idx < prefix_tokens)
+            target_end = prefix_tokens + ((q_idx - prefix_tokens) // block_tokens + 1) * block_tokens
+            target_query = (q_idx >= prefix_tokens) & (kv_idx < target_end)
+            return ((q_idx < total_tokens) & (kv_idx < total_tokens)
+                    & (prefix_query | target_query)) | (q_idx == kv_idx)
+
+        return create_block_mask(attention_mask, B=None, H=None, Q_LEN=padded, KV_LEN=padded,
+                                 device=device, _compile=False)
 
     def _set_gradient_checkpointing(self, module=None, value=False, enable=None, gradient_checkpointing_func=None):
         if enable is not None:
@@ -1183,6 +1217,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         y=None,
         viewmats=None,
         Ks=None,
+        memory_prefix_frames=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -1212,9 +1247,19 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         if self.freqs.device != device:
             self.freqs = self.freqs.to(device)
 
-        # Construct blockwise causal attn mask
-        if self.block_mask is None:
-            if clean_x is not None: # TF
+        # The mask changes with resolution, prefix length and teacher-forcing mode.
+        mask_key = (str(device), tuple(x.shape[2:]), clean_x is not None,
+                    self.independent_first_frame, self.num_frame_per_block,
+                    self.local_attn_size, memory_prefix_frames)
+        if self.block_mask is None or self._block_mask_key != mask_key:
+            if memory_prefix_frames is not None:
+                if clean_x is not None or self.independent_first_frame:
+                    raise ValueError("memory prefix attention requires the single-tensor video path")
+                self.block_mask = self._prepare_memory_attn_mask(
+                    device, x.shape[2],
+                    x.shape[-2] * x.shape[-1] // (self.patch_size[1] * self.patch_size[2]),
+                    memory_prefix_frames, self.num_frame_per_block)
+            elif clean_x is not None: # TF
                 if self.independent_first_frame:
                     raise NotImplementedError()
                 else:
@@ -1238,6 +1283,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                         num_frame_per_block=self.num_frame_per_block,
                         local_attn_size=self.local_attn_size
                     )
+            self._block_mask_key = mask_key
 
         if y is not None:
             x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
@@ -1396,7 +1442,8 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             freqs=self.freqs,
             context=context,
             context_lens=context_lens,
-            block_mask=block_mask)
+            block_mask=block_mask,
+            memory_attention=memory_prefix_frames is not None)
         if viewmats is not None:
             kwargs['viewmats'] = viewmats
             kwargs['Ks'] = Ks

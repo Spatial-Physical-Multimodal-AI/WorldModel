@@ -36,18 +36,25 @@ Memory-safe: each rank streams to its own LMDB shard, rank 0 merges at end.
 
 Usage (single or multi GPU):
     python Wan21/scripts/data_preprocessing/build_dl3dv_lmdb.py \
-        --data_dir  /home/lmy/lmy/datasets/DL3DV \
-        --output_dir ./dataset/DL3DV \
-        --vae_path   Wan21/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
+        --data_dir  data/raw/DL3DV \
+        --output_dir data/processed/stage1/dl3dv \
+        --vae_path   checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
 
     torchrun --nproc_per_node=8 Wan21/scripts/data_preprocessing/build_dl3dv_lmdb.py \
         --data_dir ... --output_dir ... --vae_path ...
 """
 
-import argparse, os, shutil, time, json
-import lmdb, numpy as np, torch, torch.nn.functional as F
+import argparse, os, time
+import numpy as np, torch
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
+
+from lmdb_utils import finish_build, open_rank_lmdb, write_record
+from preprocessing_utils import (
+    InvalidSampleError, intrinsics_from_transforms, iter_scenes, load_image_indices,
+    load_transforms, report_skip, validate_args, validate_encoded_sample,
+    validate_indices, validate_transforms,
+)
 
 # Wan VAE import (bypass wan/__init__ to avoid diffusers->torchao chain)
 import importlib.util as _ilu
@@ -56,11 +63,6 @@ _vae_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 _spec = _ilu.spec_from_file_location("wan_vae", _vae_path)
 _vae_mod = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_vae_mod)
 _video_vae = _vae_mod._video_vae
-
-try:
-    import cv2
-except ImportError:
-    cv2 = None
 
 MAX_FRAMES = 77          # frames per clip
 N_LATENT = (MAX_FRAMES - 1) // 4 + 1   # 20 latent frames (Wan VAE 4x temporal)
@@ -76,78 +78,16 @@ DEFAULT_CAPTION = ("A first-person view of a real-world environment, captured "
                    "with a smoothly moving camera.")
 
 
-# ---------------------------------------------------------------- scene utils
-def iter_scenes(data_dir):
-    """Yield (scene_dir, transforms_json_path) for every DL3DV scene under
-    `data_dir`, recursively (handles both `.../<hash>/` and `.../<subset>/<hash>/`)."""
-    out = []
-    for root, dirs, files in os.walk(data_dir):
-        if "transforms.json" in files:
-            out.append((root, os.path.join(root, "transforms.json")))
-    return sorted(out)
-
-
-def load_transforms(transforms_path):
-    with open(transforms_path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-def images_dir(scene_dir):
-    """Resolve the frames directory (480P release uses images_8/, others images/)."""
-    for name in ("images_8", "images"):
-        d = os.path.join(scene_dir, name)
-        if os.path.isdir(d):
-            return d
-    return None
-
-
-def resolve_frame_path(scene_dir, file_path):
-    """Map a transforms.json file_path ('images/frame_XXXXX.png') to a real file."""
-    base = os.path.basename(file_path)
-    d = images_dir(scene_dir)
-    if d is None:
-        return None
-    return os.path.join(d, base)
-
-
 # ---------------------------------------------------------------- frame loading
 def load_image_frames(scene_dir, frames_meta, start, target_h=480, target_w=832,
                       frames=MAX_FRAMES):
     """Load `frames` consecutive PNG frames starting at clip index `start`,
-    resize, and return [C, F, H, W] in [-1, 1]. Returns None if out of range."""
-    if cv2 is None:
-        raise RuntimeError("OpenCV (cv2) is required for DL3DV frame loading")
-    if start + frames > len(frames_meta):
-        return None
-    buf = []
-    for i in range(start, start + frames):
-        path = resolve_frame_path(scene_dir, frames_meta[i]["file_path"])
-        if path is None or not os.path.isfile(path):
-            return None
-        img = cv2.imread(path, cv2.IMREAD_COLOR)
-        if img is None:
-            return None
-        buf.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-    tensor = torch.from_numpy(np.stack(buf)).float().permute(3, 0, 1, 2)
-    if tensor.shape[2] != target_h or tensor.shape[3] != target_w:
-        tensor = F.interpolate(
-            tensor.unsqueeze(0),
-            size=(tensor.shape[1], target_h, target_w),
-            mode="trilinear", align_corners=False,
-        ).squeeze(0)
-    tensor = (tensor / 255.0 - 0.5) * 2.0
-    return tensor
+    resize, and return [C, F, H, W] in [-1, 1]. Invalid inputs raise InvalidSampleError."""
+    return load_image_indices(scene_dir, frames_meta, np.arange(start, start + frames),
+                              target_h, target_w)
 
 
 # ------------------------------------------------------------------ camera utils
-def intrinsics_from_transforms(meta):
-    """Normalized intrinsics [fx, fy, cx, cy] from a transforms.json header."""
-    w = float(meta["w"])
-    h = float(meta["h"])
-    return np.array([meta["fl_x"] / w, meta["fl_y"] / h,
-                     meta["cx"] / w, meta["cy"] / h], dtype=np.float32)
-
-
 def camera_from_transforms(meta, start):
     """Convert DL3DV transforms.json camera params into minWM intrinsics + poses.
 
@@ -162,12 +102,12 @@ def camera_from_transforms(meta, start):
     """
     intrinsics = intrinsics_from_transforms(meta)
     frames_meta = meta["frames"]
+    indices = validate_indices(start + np.arange(N_LATENT) * LATENT_FRAME_STRIDE,
+                               len(frames_meta))
 
     poses = np.zeros((N_LATENT, 7), dtype=np.float32)
-    for i in range(N_LATENT):
-        fi = start + i * LATENT_FRAME_STRIDE
-        fi = min(fi, len(frames_meta) - 1)
-        c2w = np.array(frames_meta[fi]["transform_matrix"], dtype=np.float64)
+    for i, fi in enumerate(indices):
+        c2w = validate_transforms(frames_meta[fi]["transform_matrix"], f"frame {fi}")
         # OpenGL c2w -> OpenCV w2c: w2c = diag(1,-1,-1) @ inv(c2w)
         w2c = _GL2CV @ np.linalg.inv(c2w)
         R = w2c[:3, :3]
@@ -210,7 +150,7 @@ def parse_args():
     p.add_argument("--output_dir", required=True,
                    help="output dir; merged LMDB lands at <output_dir>/data")
     p.add_argument("--vae_path",
-                   default="wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth")
+                   default="checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth")
     p.add_argument("--caption", default=DEFAULT_CAPTION,
                    help="caption used for all DL3DV samples (no captions shipped)")
     p.add_argument("--target_h", type=int, default=480)
@@ -226,7 +166,9 @@ def parse_args():
     p.add_argument("--procs_per_gpu", type=int, default=1,
                    help="number of encoding processes sharing each GPU "
                         "(device = local_rank % num_gpus)")
-    return p.parse_args()
+    args = p.parse_args()
+    validate_args(p, args)
+    return args
 
 
 def main():
@@ -241,15 +183,7 @@ def main():
     procs_per_gpu = max(1, args.procs_per_gpu)
     num_gpus = max(1, world_size // procs_per_gpu) if world_size > 1 else 1
     device_idx = local_rank % num_gpus
-    if world_size > 1:
-        import torch.distributed as dist, datetime
-        torch.cuda.set_device(device_idx)
-        backend = "gloo" if procs_per_gpu > 1 else "nccl"
-        dist.init_process_group(backend=backend,
-                                timeout=datetime.timedelta(hours=4))
-        global_rank = dist.get_rank()
-    else:
-        global_rank = 0
+    global_rank = int(os.environ.get("RANK", 0)) if world_size > 1 else 0
     device = torch.device(f"cuda:{device_idx}")
 
     rng = np.random.RandomState(args.seed + global_rank)
@@ -264,10 +198,17 @@ def main():
 
     # Build clip list: each entry = (scene_dir, meta, caption, start)
     clip_list = []
+    skipped = 0
     for scene_dir, transforms_path in scenes:
-        meta = load_transforms(transforms_path)
-        nf = len(meta["frames"])
-        if nf < MAX_FRAMES:
+        try:
+            meta = load_transforms(transforms_path)
+            nf = len(meta["frames"])
+            if nf < MAX_FRAMES:
+                raise InvalidSampleError(f"scene too short: {nf} < {MAX_FRAMES} frames")
+        except InvalidSampleError as exc:
+            skipped += 1
+            if global_rank == 0:
+                report_skip(transforms_path, exc)
             continue
         if args.clip_stride and args.clip_stride > 0:
             starts = list(range(0, nf - MAX_FRAMES + 1, args.clip_stride))
@@ -282,10 +223,9 @@ def main():
             clip_list.append((scene_dir, meta, args.caption, int(s)))
 
     if global_rank == 0:
-        print(f"Total clips: {len(clip_list)}")
+        print(f"Total clips: {len(clip_list)}; skipped during discovery: {skipped}")
     if len(clip_list) == 0:
-        print("No valid clips. Exiting.")
-        return
+        raise RuntimeError("No valid clips; check input files and clip length")
 
     # Shard across GPUs
     if world_size > 1:
@@ -295,15 +235,17 @@ def main():
         shard = clip_list
     print(f"GPU{local_rank}: {len(shard)} clips to encode")
 
-    # Init VAE
-    vae = WanVAE(args.vae_path, device)
+    if world_size > 1:
+        import torch.distributed as dist, datetime
+        torch.cuda.set_device(device_idx)
+        backend = "gloo" if procs_per_gpu > 1 else "nccl"
+        dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
+
+    vae = WanVAE(args.vae_path, device) if shard else None
 
     # Each rank streams into its own LMDB shard
-    os.makedirs(args.output_dir, exist_ok=True)
-    rank_dir = os.path.join(args.output_dir, f".rank_{global_rank}")
-    os.makedirs(rank_dir, exist_ok=True)
     rank_map = int(len(shard) * PER_SAMPLE_BYTES * 1.3) + 100_000_000
-    rank_env = lmdb.open(rank_dir, map_size=rank_map, subdir=True)
+    rank_env = open_rank_lmdb(args.output_dir, global_rank, rank_map)
 
     count = 0
     errors = 0
@@ -313,32 +255,31 @@ def main():
     pbar = tqdm(shard, desc=f"GPU{local_rank}", disable=(global_rank != 0),
                 dynamic_ncols=True)
     for (scene_dir, meta, caption, start) in pbar:
+        video_tensor = pixel = None
         try:
+            intrinsics, poses = camera_from_transforms(meta, start)
             video_tensor = load_image_frames(
                 scene_dir, meta["frames"], start, args.target_h, args.target_w,
                 frames=MAX_FRAMES)
-            if video_tensor is None:
-                errors += 1; continue
             pixel = video_tensor.unsqueeze(0).to(device)
             del video_tensor; video_tensor = None
             latent_np = vae.encode(pixel).cpu().numpy()[0]
             del pixel; pixel = None
-            intrinsics, poses = camera_from_transforms(meta, start)
-        except Exception as e:
-            print(f"Error {scene_dir}: {e}")
+            validate_encoded_sample(latent_np, intrinsics, poses, args.target_h,
+                                    args.target_w, expected_latents=N_LATENT)
+        except InvalidSampleError as e:
+            report_skip(f"{scene_dir} (start={start})", e)
             errors += 1; continue
         finally:
+            del video_tensor, pixel
             torch.cuda.empty_cache()
 
-        if latent_np.shape[0] != N_LATENT:
-            print(f"Latent frame mismatch {scene_dir}: {latent_np.shape[0]} != {N_LATENT}")
-            errors += 1; continue
-
-        with rank_env.begin(write=True) as txn:
-            txn.put(f"latents_{count}_data".encode(), latent_np.tobytes())
-            txn.put(f"prompts_{count}_data".encode(), caption.encode())
-            txn.put(f"intrinsics_{count}_data".encode(), intrinsics.tobytes())
-            txn.put(f"poses_{count}_data".encode(), poses.tobytes())
+        write_record(rank_env, {
+            f"latents_{count}_data".encode(): latent_np.tobytes(),
+            f"prompts_{count}_data".encode(): caption.encode(),
+            f"intrinsics_{count}_data".encode(): intrinsics.tobytes(),
+            f"poses_{count}_data".encode(): poses.tobytes(),
+        })
 
         if first_shape is None:
             first_shape = (latent_np.shape, intrinsics.shape, poses.shape)
@@ -354,86 +295,19 @@ def main():
         pbar.set_postfix(ok=count, err=errors, speed=f"{speed:.1f}it/s")
 
     # Write rank metadata
-    with rank_env.begin(write=True) as txn:
-        txn.put(b"__count__", str(count).encode())
-        if first_shape:
-            txn.put(b"__lat_shape__", " ".join(map(str, first_shape[0])).encode())
-            txn.put(b"__intr_shape__", " ".join(map(str, first_shape[1])).encode())
-            txn.put(b"__poses_shape__", " ".join(map(str, first_shape[2])).encode())
+    metadata = {b"__count__": str(count).encode()}
+    if first_shape:
+        metadata.update({
+            b"__lat_shape__": " ".join(map(str, first_shape[0])).encode(),
+            b"__intr_shape__": " ".join(map(str, first_shape[1])).encode(),
+            b"__poses_shape__": " ".join(map(str, first_shape[2])).encode(),
+        })
+    write_record(rank_env, metadata)
     rank_env.sync(); rank_env.close()
     print(f"GPU{local_rank}: {count} OK, {errors} errors, "
           f"{time.time() - t0:.0f}s elapsed")
 
-    # ---- Phase 2: Rank 0 merges per-rank LMDBs (streaming, constant mem) ----
-    if world_size > 1:
-        import torch.distributed as dist
-        dist.barrier()
-
-    if global_rank == 0:
-        total = 0
-        lat_shape = intr_shape = poses_shape = None
-        for r in range(world_size):
-            rd = os.path.join(args.output_dir, f".rank_{r}")
-            if not os.path.exists(rd):
-                continue
-            renv = lmdb.open(rd, readonly=True, lock=False)
-            with renv.begin() as txn:
-                total += int(txn.get(b"__count__").decode())
-                if lat_shape is None:
-                    ls = txn.get(b"__lat_shape__")
-                    if ls:
-                        lat_shape = tuple(map(int, ls.decode().split()))
-                        intr_shape = tuple(map(int,
-                            txn.get(b"__intr_shape__").decode().split()))
-                        poses_shape = tuple(map(int,
-                            txn.get(b"__poses_shape__").decode().split()))
-            renv.close()
-
-        if total == 0:
-            print("No valid samples.")
-        else:
-            print(f"Merging {total} samples ...")
-            final_dir = os.path.join(args.output_dir, "data")
-            os.makedirs(final_dir, exist_ok=True)
-            fmap = int(total * PER_SAMPLE_BYTES * 1.3) + 1_000_000_000
-            env = lmdb.open(final_dir, map_size=fmap, subdir=True)
-
-            gi = 0
-            for r in tqdm(range(world_size), desc="Merge ranks"):
-                rd = os.path.join(args.output_dir, f".rank_{r}")
-                if not os.path.exists(rd):
-                    continue
-                renv = lmdb.open(rd, readonly=True, lock=False)
-                with renv.begin() as rtxn:
-                    rc = int(rtxn.get(b"__count__").decode())
-                    for j in range(rc):
-                        lat = rtxn.get(f"latents_{j}_data".encode())
-                        cap_ = rtxn.get(f"prompts_{j}_data".encode())
-                        intr = rtxn.get(f"intrinsics_{j}_data".encode())
-                        pos = rtxn.get(f"poses_{j}_data".encode())
-                        with env.begin(write=True) as wtxn:
-                            wtxn.put(f"latents_{gi}_data".encode(), lat)
-                            wtxn.put(f"prompts_{gi}_data".encode(), cap_)
-                            wtxn.put(f"intrinsics_{gi}_data".encode(), intr)
-                            wtxn.put(f"poses_{gi}_data".encode(), pos)
-                        gi += 1
-                renv.close()
-                shutil.rmtree(rd)
-
-            with env.begin(write=True) as txn:
-                txn.put(b"latents_shape",
-                        f"{total} {' '.join(map(str, lat_shape))}".encode())
-                txn.put(b"prompts_shape", f"{total}".encode())
-                txn.put(b"intrinsics_shape",
-                        f"{total} {' '.join(map(str, intr_shape))}".encode())
-                txn.put(b"poses_shape",
-                        f"{total} {' '.join(map(str, poses_shape))}".encode())
-            env.sync(); env.close()
-            print(f"Done! {total} samples -> {final_dir}")
-
-    if world_size > 1:
-        dist.barrier()
-        dist.destroy_process_group()
+    finish_build(args.output_dir, world_size, global_rank)
 
 
 if __name__ == "__main__":

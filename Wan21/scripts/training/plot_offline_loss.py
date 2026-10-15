@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-Plot minWM training curves from the LOCAL offline wandb run — no wandb account needed.
+Plot MAI-WM training curves from a local offline wandb run.
 
 The training scripts run with WANDB_MODE=offline, so loss is written to
-/tmp/wandb/offline-run-*/run-*.wandb. This script parses that file directly and
+logs/<stage>/wandb/offline-run-*/run-*.wandb. This script parses that file directly and
 prints a progress summary + saves a PNG loss curve. Safe to run WHILE training is
 in progress (it reads the latest flushed records).
 
 Usage:
     python Wan21/scripts/training/plot_offline_loss.py                 # latest run
-    python Wan21/scripts/training/plot_offline_loss.py --run-dir /tmp/wandb/offline-run-xxx
+    python Wan21/scripts/training/plot_offline_loss.py --run-dir logs/stage1/wandb/offline-run-xxx
     python Wan21/scripts/training/plot_offline_loss.py --out ./loss_curve.png --smooth 20
 """
 
 import argparse, glob, os
+from pathlib import Path
 import numpy as np
 
 from wandb.sdk.internal.datastore import DataStore
@@ -45,7 +46,9 @@ def read_offline_run(wandb_file):
 
 
 def latest_run_dir():
-    runs = sorted(glob.glob("/tmp/wandb/offline-run-*"))
+    log_root = Path(__file__).resolve().parents[3] / "logs"
+    runs = sorted(glob.glob(str(log_root / "*" / "wandb" / "offline-run-*")),
+                  key=os.path.basename)
     if not runs:
         return None
     return runs[-1]
@@ -67,7 +70,7 @@ def ema_smooth(x, window):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", default=None,
-                    help="offline run dir; defaults to latest /tmp/wandb/offline-run-*")
+                    help="offline run dir; defaults to latest logs/*/wandb/offline-run-*")
     ap.add_argument("--out", default="loss_curve.png", help="output PNG")
     ap.add_argument("--smooth", type=int, default=10,
                     help="EMA smoothing window for the plotted curve")
@@ -76,8 +79,8 @@ def main():
 
     run_dir = args.run_dir or latest_run_dir()
     if run_dir is None:
-        print("No offline wandb run found under /tmp/wandb/. "
-              "Check that training is running.")
+        print("No offline wandb run found under logs/*/wandb/. "
+              "Use --run-dir for runs stored elsewhere.")
         return
     wfiles = glob.glob(os.path.join(run_dir, "run-*.wandb"))
     if not wfiles:
