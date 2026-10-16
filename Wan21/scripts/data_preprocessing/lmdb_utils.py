@@ -1,6 +1,7 @@
 """Validated, staged LMDB writes for preprocessing and offline merging."""
 
 from contextlib import ExitStack, contextmanager
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -13,15 +14,26 @@ import numpy as np
 from wan_utils.stage2_data import validate_temporal_metadata
 
 
-def write_record(env, record):
+def write_record(env, record, *, delete_keys=()):
     while True:
         try:
             with env.begin(write=True) as txn:
+                for key in delete_keys:
+                    txn.delete(key)
                 for key, value in record.items():
                     txn.put(key, value)
             return
         except lmdb.MapFullError:
             env.set_mapsize(max(env.info()["map_size"] * 2, 8 << 20))
+
+
+def record_digest(row):
+    digest = hashlib.sha256()
+    for name, value in sorted(row.items()):
+        digest.update(name.encode() + b"\0")
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+    return digest.hexdigest()
 
 
 def open_rank_lmdb(output_dir, rank, map_size):
@@ -103,9 +115,10 @@ def _metadata(env, rank_shards):
         else:
             shapes = {}
             count = None
-            for key, value in txn.cursor():
+            for key in txn.cursor().iternext(keys=True, values=False):
                 if not key.endswith(b"_shape"):
                     continue
+                value = txn.get(key)
                 name = key[:-6].decode()
                 dimensions = tuple(int(part) for part in value.decode().split())
                 if (not dimensions or dimensions[0] < 0
@@ -171,7 +184,8 @@ def _validate_row(row, shapes, label):
     row["prompts"].decode("utf-8")
 
 
-def merge_lmdbs(sources, destination, *, overwrite=False, rank_shards=False, validate_output=None):
+def merge_lmdbs(sources, destination, *, overwrite=False, rank_shards=False, validate_output=None,
+               extra_metadata=None, row_digests=None):
     sources = [Path(path).resolve() for path in sources]
     destination_path = Path(destination).resolve()
     if not sources:
@@ -203,7 +217,7 @@ def merge_lmdbs(sources, destination, *, overwrite=False, rank_shards=False, val
         with staged_output(destination, overwrite) as staging:
             with lmdb.open(str(staging), map_size=map_size, subdir=True) as out:
                 output_index = 0
-                for env, (count, _) in zip(envs, headers):
+                for source_index, (env, (count, _)) in enumerate(zip(envs, headers)):
                     with env.begin() as txn:
                         for index in range(count):
                             row = {}
@@ -214,15 +228,21 @@ def merge_lmdbs(sources, destination, *, overwrite=False, rank_shards=False, val
                                     raise ValueError(f"{env.path()}: missing {key.decode()}")
                                 row[name] = value
                             _validate_row(row, shapes, f"{env.path()}/sample {index}")
+                            if (row_digests is not None
+                                    and record_digest(row) != row_digests[source_index][index]):
+                                raise ValueError(f"{env.path()}/sample {index}: checkpoint checksum mismatch")
                             write_record(out, {
                                 f"{name}_{output_index}_data".encode(): value
                                 for name, value in row.items()
                             })
                             output_index += 1
-                write_record(out, {
+                metadata = {
                     f"{name}_shape".encode(): " ".join(map(str, (total, *shape))).encode()
                     for name, shape in shapes.items()
-                })
+                }
+                if extra_metadata:
+                    metadata.update(extra_metadata)
+                write_record(out, metadata)
                 out.sync()
             if validate_output is not None:
                 validate_output(staging)
@@ -231,27 +251,44 @@ def merge_lmdbs(sources, destination, *, overwrite=False, rank_shards=False, val
 
 
 def merge_rank_lmdbs(output_dir, world_size):
+    from preprocessing_resume import completed_shard_metadata
+
     sources = [Path(output_dir) / f".rank_{rank}" for rank in range(world_size)]
     if any(path.is_symlink() for path in sources):
         raise ValueError("rank shard directories must not be symlinks")
-    total = merge_lmdbs(sources, Path(output_dir) / "data", overwrite=True, rank_shards=True)
+    metadata, digests = completed_shard_metadata(sources)
+    total = merge_lmdbs(sources, Path(output_dir) / "data", overwrite=True, rank_shards=True,
+                       extra_metadata=metadata, row_digests=digests)
     # Retain every shard until the complete merged database has been published.
     for source in sources:
         shutil.rmtree(source)
     return total
 
 
-def finish_build(output_dir, world_size, rank):
+def finish_build(output_dir, world_size, rank, *, published=False):
+    from preprocessing_resume import cleanup_published_shards
+
     if world_size == 1:
+        if published:
+            cleanup_published_shards(output_dir, world_size)
+            print(f"Reusing verified completed dataset: {output_dir}/data", flush=True)
+            return
         return merge_rank_lmdbs(output_dir, world_size)
     import torch.distributed as dist
 
-    dist.barrier()
+    published_ranks = [None] * world_size
+    dist.all_gather_object(published_ranks, published)
     result = [None]
     error = None
     if rank == 0:
         try:
-            merge_rank_lmdbs(output_dir, world_size)
+            if all(published_ranks):
+                cleanup_published_shards(output_dir, world_size)
+                print(f"Reusing verified completed dataset: {output_dir}/data", flush=True)
+            elif any(published_ranks):
+                raise ValueError("ranks disagree about the completed dataset; refusing a partial rebuild")
+            else:
+                merge_rank_lmdbs(output_dir, world_size)
         except (OSError, ValueError, RuntimeError, lmdb.Error) as exc:
             error = exc
             result[0] = f"LMDB merge failed: {exc}"

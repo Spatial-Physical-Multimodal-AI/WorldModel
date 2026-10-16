@@ -83,39 +83,35 @@ Stage 2 默认从 [配置](Wan21/configs/causal_camera_memory.yaml) 中的 `chec
 
 底层 [build_sekai_lmdb.py](Wan21/scripts/data_preprocessing/build_sekai_lmdb.py) 和 [build_dl3dv_lmdb.py](Wan21/scripts/data_preprocessing/build_dl3dv_lmdb.py) 服务 Stage 1；[build_long_lmdb.py](Wan21/scripts/data_preprocessing/build_long_lmdb.py) 服务 Stage 2。[merge_v2_lmdb.py](Wan21/scripts/data_preprocessing/merge_v2_lmdb.py) 是按 schema 检查的通用合并器，支持两种格式，但不允许把长、短格式混合。
 
+激活项目 Python 环境、确认八张卡空闲后，按需要选择一个阶段：
+
+```bash
+bash Wan21/scripts/data_preprocessing/run_stage1_preprocessing.sh
+bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+默认值已写入脚本：**8 卡、Sekai＋DL3DV 全量、已有 caption CSV、自动断点恢复**。首次无数据时直接开始，中断后执行同一条命令即可继续；已完成且校验匹配的源库不重新编码。Stage 2 直接使用已有 Stage 1 训练权重时，不需要先重新预处理或训练 Stage 1。
+
+两个脚本均支持 `--help` 查看选项；日常启动不需要拼接环境变量。只想强制重做时，使用 `RESUME=0 bash ...`，详见下方恢复说明。
+
 ### Sekai 解压与编码
 
 支持完整 ZIP 或按字节拆分的 `sekai-game-walking.zip.part_*`。解压器直接跨分片读取，不额外拼接一份约 90 GB 的 ZIP；仅提取配对 MP4/NPZ 和 CSV。已有文件必须通过大小及 CRC 校验才会复用。
 
-先处理一个可检查的子集：
-
-```bash
-DATASETS=sekai NUM_GPUS=8 MAX_VIDEOS=8 EXTRACT_SEKAI=1 \
-  bash Wan21/scripts/data_preprocessing/run_stage1_preprocessing.sh
-
-DATASETS=sekai NUM_GPUS=8 MAX_VIDEOS=8 EXTRACT_SEKAI=1 \
-  bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
-```
-
-默认分辨率为 480×832。两次命令分别生成：
-
-- `data/processed/stage1/sekai/data` 和 `data/processed/stage1/combined/data`；
-- `data/processed/stage2/sekai/data` 和 `data/processed/stage2/combined/data`。
-
-全量处理时将 `MAX_VIDEOS=0`。若替换已存在的输出，需显式设置 `OVERWRITE=1`；正式全量编码前应预留磁盘空间。只有 Sekai 时务必设置 `DATASETS=sekai`，默认数据集列表还包含 DL3DV。
-
-也可独立解压：
+本机原始文件已完整解压，启动脚本默认不重复解压。新机器需要解压时，可设置 `EXTRACT_SEKAI=1`，也可单独运行：
 
 ```bash
 python Wan21/scripts/data_preprocessing/extract_sekai.py \
   --data_root data/raw/Sekai \
   --output_dir data/raw/sekai-game-walking \
-  --max_videos 8 --skip_existing
+  --max_videos 0 --skip_existing
 ```
 
-独立解压全量数据时使用 `--max_videos 0`。压缩分片保留在 `data/raw/Sekai/`，不要把 MP4/NPZ 再放入额外的 `extracted/` 子目录；Sekai 构建器只读取 `SEKAI_DIR` 的直接子文件。
+默认分辨率为 480×832，源库生成在对应阶段的 `sekai/data`，随后与 DL3DV 合并到 `combined/data`。默认不限制源数量；若调试时限制 `MAX_VIDEOS`，必须另设独立的临时 `OUTPUT_ROOT`，不要把小规模测试库写进正式训练路径。正式全量编码前应预留磁盘空间。
 
-CSV 为可选输入，使用 `videoFile`、`caption` 列。用 `SEKAI_CSV` 指定实际清单，例如 `SEKAI_CSV=data/raw/sekai-game-walking/train/sekai-game-walking.csv`；未提供或对应 caption 为空时，使用构建器定义的通用场景描述，不会自动生成逐视频语义标注。当前提供的 ZIP 内没有 caption CSV，清单需单独准备。
+压缩分片保留在 `data/raw/Sekai/`，不要把 MP4/NPZ 再放入额外的 `extracted/` 子目录；Sekai 构建器只读取 `SEKAI_DIR` 的直接子文件。
+
+脚本默认读取 `$SEKAI_DIR/train/sekai-game-walking.csv` 中的 `videoFile`、`caption` 列，本机已备好此清单。可用 `SEKAI_CSV` 指定另一份清单；若确实不使用 caption CSV，显式设置 `SEKAI_CSV=""`。指定的文件不存在会报错，不静默忽略。未使用 CSV 或对应 caption 为空时，构建器使用通用场景描述，不会自动生成逐视频语义标注。ZIP 内不自带这份 CSV，新机器需另行准备。
 
 ### DL3DV 与合并
 
@@ -131,11 +127,10 @@ ZIP 大小及 CRC 校验通过，也不代表其中的 PNG 或相机参数本身
 
 ```bash
 # 构建两个数据集，并检查混合库能够覆盖完整课程
-DATASETS="sekai dl3dv" NUM_GPUS=8 \
-  bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
 
 # 已分别构建两个数据集时，只做 CPU 合并
-DATASETS="sekai dl3dv" BUILD_DATA=0 OVERWRITE=1 \
+BUILD_DATA=0 \
   bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
 ```
 
@@ -147,12 +142,13 @@ Stage 1 同样支持上述数据集选择及仅合并模式。
 |----------|--------|------|
 | `DATASETS` | `sekai dl3dv` | 要构建/合并的数据集；允许只选一个 |
 | `NUM_GPUS` | `8` | 单节点编码进程数 |
+| `CUDA_VISIBLE_DEVICES` | `0,1,2,3,4,5,6,7` | 使用的 GPU 编号；保留调用者显式设置的值 |
 | `BUILD_DATA` | `1` | `0` 时仅合并已有源库；避免与 Conda 编译环境的 `BUILD` 变量冲突 |
-| `OVERWRITE` | `0` | 是否允许替换已有合并目标 |
+| `RESUME` | `1` | 自动从头开始/续跑/复用；`0` 丢弃选定数据集的分片并重建 |
 | `EXTRACT_SEKAI` | `0` | 构建前解压/校验 Sekai 配对文件 |
 | `SEKAI_ARCHIVE_ROOT` | `data/raw/Sekai` | ZIP 分片目录 |
 | `SEKAI_DIR` | `data/raw/sekai-game-walking` | MP4/NPZ 目录 |
-| `SEKAI_CSV` | 空 | caption CSV |
+| `SEKAI_CSV` | `$SEKAI_DIR/train/sekai-game-walking.csv` | caption CSV；显式空值表示不用 CSV |
 | `DL3DV_DIR` | `data/raw/DL3DV` | 场景根目录 |
 | `OUTPUT_ROOT` | `data/processed/stage1` 或 `stage2` | 对应阶段输出根目录 |
 | `VAE_PATH` | `checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth` | VAE 权重 |
@@ -168,6 +164,51 @@ Stage 1 同样支持上述数据集选择及仅合并模式。
 | `MASTER_PORT` | Stage 1 `29501`、Stage 2 `29502` | 单节点 rendezvous 端口 |
 
 两个脚本均透传额外参数给 Python 构建器。Stage 2 的分辨率也必须与训练配置 `image_or_video_shape` 的 latent 空间尺寸一致，不能只改预处理分辨率。编码和合并错误会以非零状态退出。
+
+### 预处理断点恢复（Stage 1 / Stage 2）
+
+三个 Python 构建器默认**自动保存并恢复断点**。每个样本的全部字段、校验和、下一任务位置在同一个 LMDB 事务中提交；跳过的坏样本也记录任务位置。SIGTERM/SIGKILL 中断后，已提交的样本不会重复编码，尚未提交的当前样本会重新处理，不通过成功条数猜测进度。
+
+日常只需要默认的 `RESUME=1`：
+
+| 输出状态 | 默认行为 |
+|----------|----------|
+| 没有断点，也没有已完成源库 | 从头处理 |
+| 存在匹配的断点 | 接着处理未提交的任务 |
+| 已完成且校验匹配的源库 | 复用，不重新加载 VAE |
+| 输入、参数或环境不匹配；断点损坏 | 明确报错，不自动覆盖 |
+
+确实要覆盖重做时，只需切换一个变量：
+
+```bash
+RESUME=0 bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+Stage 1 用法相同。`RESUME=0` 会清理选定数据集的旧 rank 分片，从头编码；原来的完整源库和合并库仍各自在新结果成功合并后才被替换。若重建中断，下次恢复默认值 `1` 续跑；继续使用 `0` 会再次从头开始。需要保留两套结果时另设 `OUTPUT_ROOT`。**不要在训练读取这些数据库期间重建或合并。**
+
+直接调用 Python 构建器时，同样默认自动恢复；`--no-resume` 表示强制重建，`--resume` 可显式启用默认模式。没有单独的覆盖或旧分片核验开关。没有恢复信息的外部旧库不会被当成有效断点，需明确重建。
+
+恢复会重新发现任务、完整计算所需源文件及 VAE/CSV/配置的 SHA256，并检查已保存记录的字段、数值、校验和及任务顺序。发现任务、输入哈希及断点核验均有 rank 0 进度条；大量文件和大 LMDB 的验证本身可能耗时较长。已完成的 rank 不再加载 VAE，合并失败后无需重编码；发布后若清理分片时被中断，恢复会核对并清理匹配的残留分片。Shell 最后始终根据所选源库重新生成合并库，替换过程由内部安全合并处理，不需要用户再设置一个覆盖开关。
+
+**“与一次跑完一致”的边界：**
+
+- 比较的是新版本在相同条件下生成的、有序 LMDB 记录及其字节内容，不是 `data.mdb` 文件本身的页布局。
+- Stage 1 原有的 `seed + rank` 抽样和 Stage 2 窗口顺序保持不变。恢复不能改 `NUM_GPUS`、`--procs_per_gpu` 或采样/分片配置；更换进程数须显式重建或使用新输出目录。
+- 编码启用 PyTorch 确定性算法、关闭 cuDNN benchmark 和 TF32，并为每个任务独立设定随机种子。`CUBLAS_WORKSPACE_CONFIG` 默认 `:4096:8`，也接受 `:16:8`，但恢复时必须保持原值。遇到不支持的非确定性算子会报错，不静默降级。这可能影响旧版本的数值或速度。
+- 前提是处理期间源数据不被修改、解码和坏样本判定稳定、硬件/驱动/软件环境一致；已有跳过记录会保留。瞬态解码错误、外部数据修改或跨环境运行不能得到无条件的逐位保证。CPU 回归覆盖了完整键值一致性、真实进程中断和多进程合并；不能以此宣称所有 GPU/内核组合都已验证。
+
+2026-10-16 已按要求删除本机两个阶段的旧测试 LMDB，以及上次中断的 1,787 条 Sekai 分片，共 13 个旧 LMDB 目录、约 42.27 GiB 文件；原始数据、正式模型权重和 Stage 1 训练检查点保留。正式输出路径不再混入冒烟测试记录，首次直接使用默认命令开始。
+
+本机的环境准备和训练启动见 [Stage 2 启动指南](docs/stage2_launch_guide.md)。
+
+断点回归默认使用小规模、内容相关的 CPU 编码替身。若同时需要运行真实 VAE 的 CPU 重加载数值检查，可显式提供权重：
+
+```bash
+CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+MAI_TEST_VAE_PATH="$PWD/checkpoints/pretrained/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth" \
+python -m unittest discover \
+  -s Wan21/scripts/data_preprocessing/tests -p 'test_preprocessing_resume.py' -v
+```
 
 ### 格式与数据完整性
 
@@ -406,7 +447,7 @@ CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 \
 
 早期八卡连通性测试将课程边界提前、回放去噪降为 2 步，并关闭 CFG，以覆盖完整控制流；当前混合数据验证关闭冷启动和回放，专门核对长/短 1:1、真实梯度累积与权重更新。正式配置仍为渐进课程、15% 冷启动、8 步回放和 30 步推理。注意力算子峰值不是完整训练显存，低分辨率长循环也不是 30 秒画质测试。
 
-上述临时脚本、配置、两步训练检查点、测试视频和专用编译缓存已清理；真实 LMDB、原始 Stage 1 检查点和正式基础模型依赖保留。没有保留随机初始化的替代模型，也没有启动持续运行的正式训练。
+上述临时脚本、配置、两步训练检查点、测试视频和专用编译缓存已清理。那次测试使用的真实数据 LMDB 也已于 2026-10-16 清理；原始 Stage 1 检查点和正式基础模型依赖保留。没有保留随机初始化的替代模型，也没有启动持续运行的正式训练。
 
 ### Stage 2 低成本代码审查（2026-10-15）
 
@@ -414,11 +455,11 @@ CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 \
 - 普通、回放、冷启动和推理相机条件统一；方向、转向后局部平移、纯旋转及不使用未来相机的回归检查通过。
 - 修复 NPZ 推理的时间压缩与默认内参不匹配，使用相同采样时基；修复配置错误延后到 GPU 编码/模型加载后才失败的问题。
 - 修复启动脚本默认参数覆盖配置内初始化权重的问题；未显式提供 `STAGE1_CKPT` 时遵循 `generator_ckpt`。
-- 预检现在能拒绝缺失/截断记录，支持完整隐变量内容检查；Stage 2 源库已存在时也要求显式 `--overwrite`，不能仅因混合库不存在就覆盖源库。
+- 预检能拒绝缺失/截断记录，支持完整隐变量内容检查；已有源库不会仅因混合库不存在就被重新编码。当前入口默认校验后复用，强制重建统一使用 `RESUME=0`。
 - 回放的三个记忆窗口复用一次历史 bank 构造；不用的回放/冷启动张量不搬到 GPU。该优化降低数据准备与传输开销，不改变回放需要额外生成器前向的事实。
 - 单独使用空闲 GPU、真实 Stage 1 生成器和低分辨率 latent 完成两次梯度累积，覆盖 BF16 PRoPE、FP32 相机归一化、冷启动与两块回放反向；SGD 测试更新可测，allocator 峰值约 16.72 GiB。文本条件为测试张量，未重复加载大文本编码器；这不是完整分辨率/AdamW 的显存上限，也不是画质实验。
 
-61 项 CPU 回归和现有 24 条真实 Stage 2 记录的完整 CPU 内容校验通过；本次没有重新编码数据、修改 Stage 1 权重或启动八卡长训练。临时 GPU 检查脚本和专用编译缓存已清理，正式回归测试保留。仍需注意：默认回放是两块截断回放，不是完整 30 秒自由 rollout；保存的生成器检查点不包含优化器状态，不能当作无损断点续训快照。正式训练应使用明确的步数预算和独立输出目录，不能以代码连通性验证替代长期质量实验。
+那次检查的 61 项 CPU 回归和当时 24 条真实 Stage 2 测试记录的完整 CPU 内容校验通过；没有重新编码数据、修改 Stage 1 权重或启动八卡长训练。临时 GPU 检查脚本和专用编译缓存已清理，正式回归测试保留。仍需注意：默认回放是两块截断回放，不是完整 30 秒自由 rollout；保存的生成器检查点不包含优化器状态，不能当作无损断点续训快照。正式训练应使用明确的步数预算和独立输出目录，不能以代码连通性验证替代长期质量实验。
 
 一次同机单 CPU 线程局部计时中，在同一条真实轨迹的帧号 236（从 0 计）查询、20 帧召回预算下，CCM 检索中位数约 0.53 ms，本项目原有 20,000 点 FOV 实现约 645 ms；在线入库另约 2 ms。该结果只比较本地检索实现，不代表 WorldPlay 官方系统性能或整模型生成加速。
 

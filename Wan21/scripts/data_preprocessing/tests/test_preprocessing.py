@@ -49,6 +49,8 @@ class PreprocessingTests(unittest.TestCase):
         self.raw = self.root / "raw"
         self.raw.mkdir()
         self.output = self.root / "output"
+        self.vae_path = self.root / "fake-vae.pth"
+        self.vae_path.write_bytes(b"fake VAE fixture; never loaded")
 
     def tearDown(self):
         self.temp.cleanup()
@@ -76,6 +78,7 @@ class PreprocessingTests(unittest.TestCase):
         args = [
             "builder", "--data_dir", str(self.raw), "--output_dir", str(self.output),
             "--target_h", "8", "--target_w", "8",
+            "--vae_path", str(self.vae_path),
         ]
         if module is long:
             args += ["--dataset", "dl3dv", "--min_latents", "28"]
@@ -409,14 +412,46 @@ class PreprocessingTests(unittest.TestCase):
                 long.parse_args()
         self.assertFalse(self.output.exists())
 
-    def test_stage2_existing_source_library_requires_explicit_overwrite(self):
+    def test_stage2_existing_source_library_is_reused_unless_restart_is_explicit(self):
         self.scene("valid")
         self.run_builder(long)
         with mock.patch.object(FakeVAE, "__init__", side_effect=AssertionError("VAE loaded")):
-            with self.assertRaises(SystemExit):
-                self.run_builder(long)
-        self.run_builder(long, "--overwrite")
+            self.assertIn("verified published output", self.run_builder(long))
+        self.run_builder(long, "--no-resume")
         self.assertEqual(self.count(), 1)
+
+    def test_all_builder_help_and_auto_resume_defaults(self):
+        for module in (short_sekai, short_dl3dv, long):
+            with self.subTest(builder=module.__name__):
+                output = io.StringIO()
+                with mock.patch.object(sys, "argv", ["builder", "--help"]), \
+                        contextlib.redirect_stdout(output):
+                    with self.assertRaises(SystemExit) as caught:
+                        module.parse_args()
+                self.assertEqual(caught.exception.code, 0)
+                self.assertIn("--no-resume", output.getvalue())
+                self.assertNotIn("--overwrite", output.getvalue())
+                self.assertNotIn("--verify_legacy", output.getvalue())
+                argv = ["builder", "--data_dir", str(self.raw), "--output_dir", str(self.output)]
+                if module is long:
+                    argv += ["--dataset", "dl3dv"]
+                with mock.patch.dict(os.environ, {"WORLD_SIZE": "1", "RANK": "0"}):
+                    with mock.patch.object(sys, "argv", argv):
+                        parsed = module.parse_args()
+                    self.assertTrue(parsed.resume)
+                    limit = parsed.max_scenes if module is short_dl3dv else parsed.max_videos
+                    self.assertEqual(limit, 0)
+                    with mock.patch.object(sys, "argv", [*argv, "--no-resume"]):
+                        self.assertFalse(module.parse_args().resume)
+                self.assertFalse(self.output.exists())
+
+    def test_restart_cannot_target_raw_data(self):
+        for module in (short_sekai, short_dl3dv, long):
+            with self.subTest(builder=module.__name__):
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_builder(module, "--output_dir", str(self.raw), "--no-resume")
+                self.assertEqual(caught.exception.code, 2)
+                self.assertFalse((self.raw / ".rank_0").exists())
 
     def test_decoder_timestamp_failure_is_an_explicit_invalid_sample(self):
         reader = mock.MagicMock()

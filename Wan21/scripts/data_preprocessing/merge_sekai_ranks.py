@@ -10,10 +10,12 @@ Usage:
 """
 
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 import shutil
 
 from lmdb_utils import merge_lmdbs
+from preprocessing_resume import completed_shard_metadata, rank_lock
 
 
 def main():
@@ -24,15 +26,23 @@ def main():
     if Path(args.output).name != args.output or args.output in ("", ".", ".."):
         parser.error("output must be a single directory name under input_dir")
     source_root = Path(args.input_dir)
-    sources = sorted(path for path in source_root.iterdir()
-                     if path.name.startswith(".rank_") and path.is_dir())
+    sources = sorted((path for path in source_root.iterdir()
+                      if path.name.startswith(".rank_") and path.is_dir()),
+                     key=lambda path: int(path.name.removeprefix(".rank_")))
     if not sources:
         raise RuntimeError(f"No rank shards found in {source_root}")
     if any(path.is_symlink() for path in sources):
         raise ValueError("rank shard directories must not be symlinks")
-    merge_lmdbs(sources, source_root / args.output, overwrite=True, rank_shards=True)
-    for source in sources:
-        shutil.rmtree(source)
+    if [path.name for path in sources] != [f".rank_{rank}" for rank in range(len(sources))]:
+        raise ValueError("rank shards must be consecutive starting at rank zero")
+    with ExitStack() as locks:
+        for rank in range(len(sources)):
+            locks.enter_context(rank_lock(source_root, rank))
+        metadata, digests = completed_shard_metadata(sources)
+        merge_lmdbs(sources, source_root / args.output, overwrite=True, rank_shards=True,
+                    extra_metadata=metadata, row_digests=digests)
+        for source in sources:
+            shutil.rmtree(source)
 
 
 if __name__ == "__main__":

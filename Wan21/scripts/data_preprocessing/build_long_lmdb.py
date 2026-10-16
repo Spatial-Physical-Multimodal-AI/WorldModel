@@ -34,7 +34,11 @@ from omegaconf import OmegaConf
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
-from lmdb_utils import finish_build, open_rank_lmdb, write_record
+from lmdb_utils import finish_build
+from preprocessing_resume import (
+    ResumeWriter, add_resume_arguments, build_manifest, configure_reproducibility,
+    image_input_paths, seed_job, validate_resume_args,
+)
 from preprocessing_utils import (
     InvalidSampleError, intrinsics_from_transforms, iter_scenes, load_image_indices,
     load_sekai_camera, load_transforms, load_video_indices, read_captions,
@@ -179,8 +183,7 @@ def parse_args():
                    help="limit videos/scenes; 0 processes all available inputs")
     p.add_argument("--procs_per_gpu", type=int, default=1,
                    help="number of encoding processes sharing each GPU")
-    p.add_argument("--overwrite", action="store_true",
-                   help="allow replacement of an existing dataset LMDB after a successful build")
+    add_resume_arguments(p)
     args = p.parse_args()
     try:
         config = OmegaConf.load(args.training_config) if args.training_config else None
@@ -196,8 +199,7 @@ def parse_args():
     validate_args(p, args)
     if config is not None and (args.target_h != height or args.target_w != width):
         p.error(f"preprocessing resolution must match training: {height}x{width}")
-    if os.path.exists(os.path.join(args.output_dir, "data")) and not args.overwrite:
-        p.error("dataset LMDB already exists; pass --overwrite to rebuild it")
+    validate_resume_args(p, args)
     if not np.isfinite(args.target_fps) or args.target_fps <= 0:
         p.error("target_fps must be finite and positive")
     if args.training_config and (args.target_fps != fps or args.min_latents < minimum
@@ -209,9 +211,6 @@ def parse_args():
         p.error("target_frames is too small for min_latents")
     if args.max_videos < 0:
         p.error("max_videos must be nonnegative (0 means all)")
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    if world_size % args.procs_per_gpu:
-        p.error("WORLD_SIZE must be divisible by procs_per_gpu")
     return args
 
 
@@ -222,8 +221,7 @@ def estimate_bytes_per_sample(n_latent):
 
 def main():
     args = parse_args()
-    if os.path.realpath(args.output_dir) == os.path.realpath(args.data_dir):
-        raise ValueError("output_dir must be separate from the raw dataset directory")
+    configure_reproducibility()
 
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
@@ -250,7 +248,8 @@ def main():
     # ---- build job list
     job_list = []
     skipped = 0
-    for unit in stems:
+    for unit in tqdm(stems, desc=f"Discover {args.dataset}", disable=global_rank != 0,
+                     dynamic_ncols=True):
         source = os.path.join(args.data_dir, unit + ".mp4") if args.dataset == "sekai" else unit[1]
         try:
             if args.dataset == "sekai":
@@ -301,89 +300,74 @@ def main():
         shard = job_list
     print(f"GPU{local_rank}: {len(shard)} jobs")
 
-    if world_size > 1:
-        import torch.distributed as dist, datetime
-        torch.cuda.set_device(device_idx)
-        backend = "gloo" if procs_per_gpu > 1 else "nccl"
-        dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
-
-    vae = WanVAE(args.vae_path, device) if shard else None
-
     max_nlat = max(j[4] for j in shard) if shard else args.target_frames // 4
     rank_map = int(len(shard) * estimate_bytes_per_sample(max_nlat) * 1.3) + 100_000_000
-    rank_env = open_rank_lmdb(args.output_dir, global_rank, rank_map)
+    source_paths = []
+    for kind, path, npz, _, _, _, meta, _ in shard:
+        source_paths.extend((path, npz) if kind == "sekai"
+                            else image_input_paths(path, meta["frames"]))
+    manifest = build_manifest(args, 2, args.dataset, shard, source_paths,
+                              world_size, global_rank, device)
+    with ResumeWriter(args.output_dir, global_rank, rank_map, manifest,
+                      resume=args.resume) as checkpoint:
+        if world_size > 1:
+            import torch.distributed as dist, datetime
+            torch.cuda.set_device(device_idx)
+            backend = "gloo" if procs_per_gpu > 1 else "nccl"
+            dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
 
-    count = 0
-    errors = 0
-    first_shape = None
-    t0 = time.time()
+        vae = WanVAE(args.vae_path, device) if checkpoint.next_job < len(shard) else None
+        t0, initial_count = time.time(), checkpoint.count
+        pbar = tqdm(range(checkpoint.next_job, len(shard)), total=len(shard),
+                    initial=checkpoint.next_job, desc=f"GPU{local_rank}",
+                    disable=global_rank != 0, dynamic_ncols=True)
+        for job_index in pbar:
+            kind, path_or_dir, npz_path, dec_idx, n_latent, caption, meta, timing = shard[job_index]
+            seed_job(args.seed, global_rank, job_index)
+            tensor = pixel = None
+            try:
+                if kind == "sekai":
+                    tensor = load_sekai_frames(path_or_dir, dec_idx, args.target_h, args.target_w)
+                    intrinsics, poses = camera_sekai_long(npz_path, dec_idx, n_latent)
+                else:
+                    tensor = load_dl3dv_frames(path_or_dir, meta["frames"], args.target_h, args.target_w)
+                    intrinsics, poses = camera_dl3dv_long(meta, n_latent)
+                pixel = tensor.unsqueeze(0).to(device)
+                del tensor; tensor = None
+                latent_np = vae.encode(pixel).cpu().numpy()[0]
+                del pixel; pixel = None
+                validate_encoded_sample(latent_np, intrinsics, poses, args.target_h,
+                                        args.target_w, min_latents=args.min_latents,
+                                        expected_latents=n_latent)
+                validate_temporal_metadata(timing, latent_np.shape[0])
+            except InvalidSampleError as e:
+                report_skip(path_or_dir, e)
+                checkpoint.skip(job_index, e)
+                pbar.set_postfix(ok=checkpoint.count, err=checkpoint.errors)
+                continue
+            finally:
+                del tensor, pixel
+                torch.cuda.empty_cache()
 
-    pbar = tqdm(shard, desc=f"GPU{local_rank}", disable=(global_rank != 0),
-                dynamic_ncols=True)
-    for (kind, path_or_dir, npz_path, dec_idx, n_latent, caption, meta, timing) in pbar:
-        tensor = pixel = None
-        try:
-            if kind == "sekai":
-                tensor = load_sekai_frames(path_or_dir, dec_idx,
-                                           args.target_h, args.target_w)
-                intrinsics, poses = camera_sekai_long(npz_path, dec_idx, n_latent)
-            else:
-                tensor = load_dl3dv_frames(path_or_dir, meta["frames"],
-                                           args.target_h, args.target_w)
-                intrinsics, poses = camera_dl3dv_long(meta, n_latent)
-            pixel = tensor.unsqueeze(0).to(device)
-            del tensor; tensor = None
-            latent_np = vae.encode(pixel).cpu().numpy()[0]
-            del pixel; pixel = None
-            validate_encoded_sample(latent_np, intrinsics, poses, args.target_h,
-                                    args.target_w, min_latents=args.min_latents,
-                                    expected_latents=n_latent)
-            validate_temporal_metadata(timing, latent_np.shape[0])
-        except InvalidSampleError as e:
-            report_skip(path_or_dir, e)
-            errors += 1; continue
-        finally:
-            del tensor, pixel
-            torch.cuda.empty_cache()
+            checkpoint.commit(job_index, {
+                "latents": latent_np.tobytes(), "prompts": caption.encode(),
+                "intrinsics": intrinsics.tobytes(), "poses": poses.tobytes(),
+                "lengths": np.array([latent_np.shape[0]], dtype=np.int32).tobytes(),
+                "temporal": timing,
+            })
+            if checkpoint.count == 1 and global_rank == 0:
+                print(f"\nFirst sample: latent={latent_np.shape} "
+                      f"intrinsics={intrinsics} poses={poses.shape}")
+            del latent_np, intrinsics, poses
+            elapsed = time.time() - t0
+            speed = (checkpoint.count - initial_count) / elapsed if elapsed > 0 else 0
+            pbar.set_postfix(ok=checkpoint.count, err=checkpoint.errors, speed=f"{speed:.3f}it/s")
 
-        n_latent_actual = latent_np.shape[0]
-        length_arr = np.array([n_latent_actual], dtype=np.int32)
-        write_record(rank_env, {
-            f"latents_{count}_data".encode(): latent_np.tobytes(),
-            f"prompts_{count}_data".encode(): caption.encode(),
-            f"intrinsics_{count}_data".encode(): intrinsics.tobytes(),
-            f"poses_{count}_data".encode(): poses.tobytes(),
-            f"lengths_{count}_data".encode(): length_arr.tobytes(),
-            f"temporal_{count}_data".encode(): timing,
-        })
-
-        if first_shape is None:
-            first_shape = (latent_np.shape, intrinsics.shape, poses.shape)
-        if count == 0 and local_rank == 0:
-            print(f"\nFirst sample: latent={latent_np.shape} "
-                  f"intrinsics={intrinsics} poses={poses.shape}")
-
-        del latent_np, intrinsics, poses
-        count += 1
-        elapsed = time.time() - t0
-        speed = count / elapsed if elapsed > 0 else 0
-        pbar.set_postfix(ok=count, err=errors, speed=f"{speed:.1f}it/s")
-
-    metadata = {b"__count__": str(count).encode()}
-    if first_shape:
-        metadata.update({
-            b"__lat_shape__": " ".join(map(str, first_shape[0][1:])).encode(),
-            b"__intr_shape__": " ".join(map(str, first_shape[1])).encode(),
-            b"__poses_shape__": str(first_shape[2][1]).encode(),
-            b"__lengths_shape__": b"1",
-            b"__temporal_schema__": b"1",
-        })
-    write_record(rank_env, metadata)
-    rank_env.sync(); rank_env.close()
-    print(f"GPU{local_rank}: {count} OK, {errors} errors, "
-          f"{time.time() - t0:.0f}s elapsed")
-
-    finish_build(args.output_dir, world_size, global_rank)
+        checkpoint.finish()
+        checkpoint.close_database()
+        print(f"GPU{local_rank}: {checkpoint.count} OK, {checkpoint.errors} errors, "
+              f"{time.time() - t0:.0f}s elapsed")
+        finish_build(args.output_dir, world_size, global_rank, published=checkpoint.published)
 
 
 if __name__ == "__main__":

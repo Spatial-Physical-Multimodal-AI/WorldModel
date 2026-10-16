@@ -48,7 +48,11 @@ import numpy as np, torch
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
-from lmdb_utils import finish_build, open_rank_lmdb, write_record
+from lmdb_utils import finish_build
+from preprocessing_resume import (
+    ResumeWriter, add_resume_arguments, build_manifest, configure_reproducibility,
+    seed_job, validate_resume_args,
+)
 from preprocessing_utils import (
     InvalidSampleError, load_sekai_camera, load_video_indices, read_captions,
     report_skip, validate_args, validate_encoded_sample, video_frame_count,
@@ -134,7 +138,7 @@ class WanVAE:
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--data_dir", required=True,
-                   help="sekai-game-walking/extracted/sekai-game-walking directory")
+                   help="directory containing paired Sekai MP4/NPZ files")
     p.add_argument("--csv_path", default="",
                    help="optional sekai train CSV for captions")
     p.add_argument("--output_dir", required=True,
@@ -149,19 +153,22 @@ def parse_args():
     p.add_argument("--clip_stride", type=int, default=0,
                    help="fixed stride between clips (0 => random window per clip)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--max_videos", type=int, default=-1,
-                   help="limit number of videos (for smoke tests)")
+    p.add_argument("--max_videos", type=int, default=0,
+                   help="limit number of videos; 0 processes all available inputs")
     p.add_argument("--procs_per_gpu", type=int, default=1,
                    help="number of encoding processes sharing each GPU "
-                        "(device = local_rank % num_gpus)")
+                        "(device = local_rank %% num_gpus)")
+    add_resume_arguments(p)
     args = p.parse_args()
     validate_args(p, args)
+    validate_resume_args(p, args)
     return args
 
 
 def main():
     global MAX_FRAMES, N_LATENT
     args = parse_args()
+    configure_reproducibility()
     MAX_FRAMES = args.frames_per_clip
     N_LATENT = (MAX_FRAMES - 1) // 4 + 1
 
@@ -191,7 +198,7 @@ def main():
     # Build clip list: each entry = (video_path, npz_path, caption, start)
     clip_list = []
     skipped = 0
-    for stem in stems:
+    for stem in tqdm(stems, desc="Discover sekai", disable=global_rank != 0, dynamic_ncols=True):
         vp = os.path.join(args.data_dir, stem + ".mp4")
         npz = os.path.join(args.data_dir, stem + ".npz")
         try:
@@ -235,79 +242,62 @@ def main():
         shard = clip_list
     print(f"GPU{local_rank}: {len(shard)} clips to encode")
 
-    if world_size > 1:
-        import torch.distributed as dist, datetime
-        torch.cuda.set_device(device_idx)
-        backend = "gloo" if procs_per_gpu > 1 else "nccl"
-        dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
-
-    vae = WanVAE(args.vae_path, device) if shard else None
-
-    # Each rank streams into its own LMDB shard (no memory buildup)
     rank_map = int(len(shard) * PER_SAMPLE_BYTES * 1.3) + 100_000_000
-    rank_env = open_rank_lmdb(args.output_dir, global_rank, rank_map)
+    source_paths = [path for vp, npz, _, _ in shard for path in (vp, npz)]
+    manifest = build_manifest(args, 1, "sekai", shard, source_paths, world_size, global_rank, device)
+    with ResumeWriter(args.output_dir, global_rank, rank_map, manifest,
+                      resume=args.resume) as checkpoint:
+        if world_size > 1:
+            import torch.distributed as dist, datetime
+            torch.cuda.set_device(device_idx)
+            backend = "gloo" if procs_per_gpu > 1 else "nccl"
+            dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
 
-    count = 0
-    errors = 0
-    first_shape = None
-    t0 = time.time()
+        vae = WanVAE(args.vae_path, device) if checkpoint.next_job < len(shard) else None
+        t0, initial_count = time.time(), checkpoint.count
+        pbar = tqdm(range(checkpoint.next_job, len(shard)), total=len(shard),
+                    initial=checkpoint.next_job, desc=f"GPU{local_rank}",
+                    disable=global_rank != 0, dynamic_ncols=True)
+        for job_index in pbar:
+            vp, npz, caption, start = shard[job_index]
+            seed_job(args.seed, global_rank, job_index)
+            video_tensor = pixel = None
+            try:
+                intrinsics, poses = camera_from_npz(npz, start)
+                video_tensor = load_video_frames(
+                    vp, start, args.target_h, args.target_w, frames=MAX_FRAMES)
+                pixel = video_tensor.unsqueeze(0).to(device)
+                del video_tensor; video_tensor = None
+                latent_np = vae.encode(pixel).cpu().numpy()[0]
+                del pixel; pixel = None
+                validate_encoded_sample(latent_np, intrinsics, poses, args.target_h,
+                                        args.target_w, expected_latents=N_LATENT)
+            except InvalidSampleError as e:
+                report_skip(f"{vp} (start={start})", e)
+                checkpoint.skip(job_index, e)
+                pbar.set_postfix(ok=checkpoint.count, err=checkpoint.errors)
+                continue
+            finally:
+                del video_tensor, pixel
+                torch.cuda.empty_cache()
 
-    pbar = tqdm(shard, desc=f"GPU{local_rank}", disable=(global_rank != 0),
-                dynamic_ncols=True)
-    for (vp, npz, caption, start) in pbar:
-        video_tensor = pixel = None
-        try:
-            intrinsics, poses = camera_from_npz(npz, start)
-            video_tensor = load_video_frames(
-                vp, start, args.target_h, args.target_w, frames=MAX_FRAMES)
-            pixel = video_tensor.unsqueeze(0).to(device)
-            del video_tensor; video_tensor = None
-            latent_np = vae.encode(pixel).cpu().numpy()[0]
-            del pixel; pixel = None
-            validate_encoded_sample(latent_np, intrinsics, poses, args.target_h,
-                                    args.target_w, expected_latents=N_LATENT)
-        except InvalidSampleError as e:
-            report_skip(f"{vp} (start={start})", e)
-            errors += 1; continue
-        finally:
-            del video_tensor, pixel
-            torch.cuda.empty_cache()
+            checkpoint.commit(job_index, {
+                "latents": latent_np.tobytes(), "prompts": caption.encode(),
+                "intrinsics": intrinsics.tobytes(), "poses": poses.tobytes(),
+            })
+            if checkpoint.count == 1 and global_rank == 0:
+                print(f"\nFirst sample: latent={latent_np.shape} "
+                      f"intrinsics={intrinsics} poses={poses.shape}")
+            del latent_np, intrinsics, poses
+            elapsed = time.time() - t0
+            speed = (checkpoint.count - initial_count) / elapsed if elapsed > 0 else 0
+            pbar.set_postfix(ok=checkpoint.count, err=checkpoint.errors, speed=f"{speed:.3f}it/s")
 
-        # Stream write to per-rank LMDB
-        write_record(rank_env, {
-            f"latents_{count}_data".encode(): latent_np.tobytes(),
-            f"prompts_{count}_data".encode(): caption.encode(),
-            f"intrinsics_{count}_data".encode(): intrinsics.tobytes(),
-            f"poses_{count}_data".encode(): poses.tobytes(),
-        })
-
-        if first_shape is None:
-            first_shape = (latent_np.shape, intrinsics.shape, poses.shape)
-        if count == 0 and local_rank == 0:
-            print(f"\nFirst sample: latent={latent_np.shape} "
-                  f"intrinsics={intrinsics} poses={poses.shape}")
-
-        del latent_np, intrinsics, poses
-        count += 1
-
-        elapsed = time.time() - t0
-        speed = (count) / elapsed if elapsed > 0 else 0
-        pbar.set_postfix(ok=count, err=errors, speed=f"{speed:.1f}it/s")
-
-    # Write rank metadata
-    metadata = {b"__count__": str(count).encode()}
-    if first_shape:
-        metadata.update({
-            b"__lat_shape__": " ".join(map(str, first_shape[0])).encode(),
-            b"__intr_shape__": " ".join(map(str, first_shape[1])).encode(),
-            b"__poses_shape__": " ".join(map(str, first_shape[2])).encode(),
-        })
-    write_record(rank_env, metadata)
-    rank_env.sync(); rank_env.close()
-    print(f"GPU{local_rank}: {count} OK, {errors} errors, "
-          f"{time.time() - t0:.0f}s elapsed")
-
-    finish_build(args.output_dir, world_size, global_rank)
+        checkpoint.finish()
+        checkpoint.close_database()
+        print(f"GPU{local_rank}: {checkpoint.count} OK, {checkpoint.errors} errors, "
+              f"{time.time() - t0:.0f}s elapsed")
+        finish_build(args.output_dir, world_size, global_rank, published=checkpoint.published)
 
 
 if __name__ == "__main__":
