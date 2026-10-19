@@ -1,8 +1,10 @@
+from contextlib import contextmanager
 from datetime import timedelta
 import json
 import multiprocessing
 import os
 from pathlib import Path
+import random
 import sys
 import tempfile
 import unittest
@@ -14,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import lmdb
 import numpy as np
+import torch
 import torch.distributed as dist
 from torch.utils.data.distributed import DistributedSampler
 from omegaconf import OmegaConf
@@ -127,6 +130,34 @@ class LmdbMergeTests(unittest.TestCase):
         self.assertFalse((self.root / ".rank_0").exists())
         self.assertFalse((self.root / ".rank_1").exists())
 
+    def test_merge_enables_readahead_without_changing_output(self):
+        original_open = lmdb.open
+
+        def without_readahead(*args, **kwargs):
+            if kwargs.get("readonly"):
+                kwargs["readahead"] = False
+            return original_open(*args, **kwargs)
+
+        for rank_shards in (False, True):
+            for variable in (False, True):
+                with self.subTest(rank_shards=rank_shards, variable=variable):
+                    name = f"{rank_shards}-{variable}"
+                    source = self.source(
+                        f"source-{name}", lengths=(32, 124), rank=rank_shards,
+                        variable=variable, timing_mode="fixed_fps" if variable else None,
+                    )
+                    expected, actual = self.root / f"old-{name}", self.root / f"new-{name}"
+                    with mock.patch("lmdb_utils.lmdb.open", side_effect=without_readahead):
+                        merge_lmdbs([source], expected, rank_shards=rank_shards)
+                    with mock.patch("lmdb_utils.lmdb.open", wraps=original_open) as opened:
+                        merge_lmdbs([source], actual, rank_shards=rank_shards)
+                    readers = [call for call in opened.call_args_list
+                               if call.kwargs.get("readonly")]
+                    self.assertEqual(len(readers), 1)
+                    self.assertIs(readers[0].kwargs["readahead"], True)
+                    self.assertEqual(self.contents(actual), self.contents(expected))
+                    self.assertTrue(source.is_dir())
+
     def training_config(self):
         return OmegaConf.create({
             "video_fps": 16, "memory_frames": 20, "temporal_context_size": 8,
@@ -134,6 +165,187 @@ class LmdbMergeTests(unittest.TestCase):
             "horizon_frames": [32, 64, 128, 240],
             "image_or_video_shape": [1, 24, 16, 1, 1],
         })
+
+    def test_stage2_readers_enable_readahead_without_changing_samples(self):
+        timed = self.source("shards/a", lengths=(32, 240), timing_mode="fixed_fps")
+        images = self.source("shards/b", lengths=(64, 128), timing_mode="ordered_images")
+        values = np.linspace(-2, 2, 240 * 16, dtype=np.float16)
+        self.corrupt(timed, b"latents_1_data", values.tobytes())
+        single = self.root / "single"
+        merge_lmdbs([timed, images], single)
+        original_open = lmdb.open
+
+        def without_readahead(*args, **kwargs):
+            kwargs["readahead"] = False
+            return original_open(*args, **kwargs)
+
+        def read_dataset(path):
+            dataset = CameraMemoryLMDBDataset(str(path), memory_strategy="recent")
+            try:
+                envs = dataset.envs if dataset._sharded else [dataset.env]
+                return {
+                    "readahead": [env.flags()["readahead"] for env in envs],
+                    "lengths": dataset.sequence_lengths.tolist(),
+                    "temporal": dataset.temporal_metadata,
+                    "eligible": {h: rows.tolist() for h, rows in
+                                 dataset.validate_curriculum(self.training_config()).items()},
+                    "samples": [dataset._read_sample(index) for index in range(len(dataset))],
+                }
+            finally:
+                dataset.close()
+
+        for path, env_count in ((single, 1), (self.root / "shards", 2)):
+            with self.subTest(path=path.name):
+                with mock.patch("wan_utils.dataset.lmdb.open", side_effect=without_readahead):
+                    expected = read_dataset(path)
+                actual = read_dataset(path)
+                self.assertEqual(expected["readahead"], [False] * env_count)
+                self.assertEqual(actual["readahead"], [True] * env_count)
+                for key in ("lengths", "temporal", "eligible"):
+                    self.assertEqual(actual[key], expected[key])
+                self.assertEqual(len(actual["samples"]), 4)
+                for sample, reference in zip(actual["samples"], expected["samples"]):
+                    for field, original in zip(sample, reference):
+                        if isinstance(field, np.ndarray):
+                            self.assertEqual(field.dtype, original.dtype)
+                            self.assertEqual(field.shape, original.shape)
+                            self.assertEqual(field.tobytes(), original.tobytes())
+                        else:
+                            self.assertEqual(field, original)
+
+    def test_stage2_preflight_uses_readahead_with_and_without_full_record_checks(self):
+        source = self.source("timed", lengths=(240,), timing_mode="fixed_fps")
+        original_open = lmdb.open
+        for check_records in (False, True):
+            with self.subTest(check_records=check_records):
+                with mock.patch("wan_utils.dataset.lmdb.open", wraps=original_open) as opened:
+                    validate_lmdb(source, self.training_config(), check_records=check_records)
+                self.assertEqual(len(opened.call_args_list), 1)
+                self.assertIs(opened.call_args.kwargs["readahead"], True)
+                self.assertIs(opened.call_args.kwargs["readonly"], True)
+
+    def test_prevalidated_startup_reads_only_shapes_lengths_and_timing(self):
+        first = self.source("shards/a", lengths=(32, 240), timing_mode="fixed_fps")
+        second = self.source("shards/b", lengths=(64,), timing_mode="ordered_images")
+        single = self.root / "single"
+        merge_lmdbs([first, second], single)
+        original_open = lmdb.open
+        read_keys = []
+
+        def index_only_open(*args, **kwargs):
+            environment = original_open(*args, **kwargs)
+            wrapper = mock.Mock(wraps=environment)
+
+            @contextmanager
+            def begin(*args, **kwargs):
+                with environment.begin(*args, **kwargs) as transaction:
+                    proxy = mock.Mock(wraps=transaction)
+
+                    def get(key, *args, **kwargs):
+                        self.assertTrue(
+                            key.endswith(b"_shape")
+                            or key.startswith((b"lengths_", b"temporal_")), key)
+                        read_keys.append(key)
+                        return transaction.get(key, *args, **kwargs)
+
+                    proxy.get.side_effect = get
+                    yield proxy
+
+            wrapper.begin.side_effect = begin
+            return wrapper
+
+        for path in (single, self.root / "shards"):
+            with self.subTest(path=path.name):
+                read_keys.clear()
+                with mock.patch("wan_utils.dataset.lmdb.open", side_effect=index_only_open):
+                    dataset = CameraMemoryLMDBDataset(str(path), validate_on_init=False)
+                    try:
+                        self.assertEqual(dataset.sequence_lengths.tolist(), [32, 240, 64])
+                        eligible = dataset.validate_curriculum(self.training_config())
+                        self.assertEqual(
+                            {h: rows.tolist() for h, rows in eligible.items()},
+                            {32: [0, 1, 2], 64: [1, 2], 128: [1], 240: [1]})
+                    finally:
+                        dataset.close()
+                self.assertEqual(sum(key.endswith(b"_data") for key in read_keys), 6)
+
+    def test_prevalidated_startup_preserves_training_samples(self):
+        timed = self.source("shards/a", lengths=(32, 240), timing_mode="fixed_fps")
+        images = self.source("shards/b", lengths=(64, 128), timing_mode="ordered_images")
+        self.corrupt(timed, b"latents_1_data", np.linspace(
+            -2, 2, 240 * 16, dtype=np.float16).tobytes())
+        poses = np.zeros((240, 7), np.float32)
+        poses[:, 0] = np.arange(240) / 100
+        poses[:, -1] = 1
+        self.corrupt(timed, b"poses_1_data", poses.tobytes())
+        single = self.root / "single"
+        merge_lmdbs([timed, images], single)
+
+        def read_samples(path, validate):
+            dataset = CameraMemoryLMDBDataset(
+                str(path), validate_on_init=validate, include_replay=True,
+                replay_chunks=2, include_bootstrap=True, horizon_tail_probability=0.5)
+            previous_random = random.getstate()
+            try:
+                random.seed(7)
+                eligible = dataset.validate_curriculum(self.training_config())
+                samples = [dataset[index] for index in
+                           ((0, 32), (1, 240), (2, 240, 64), (3, 128))]
+                return {h: rows.tolist() for h, rows in eligible.items()}, samples
+            finally:
+                random.setstate(previous_random)
+                dataset.close()
+
+        for path in (single, self.root / "shards"):
+            with self.subTest(path=path.name):
+                expected_indices, expected = read_samples(path, True)
+                actual_indices, actual = read_samples(path, False)
+                self.assertEqual(actual_indices, expected_indices)
+                self.assertEqual(len(actual), len(expected))
+                for sample, reference in zip(actual, expected):
+                    self.assertEqual(sample.keys(), reference.keys())
+                    for name, value in sample.items():
+                        if isinstance(value, torch.Tensor):
+                            self.assertEqual(value.dtype, reference[name].dtype)
+                            self.assertTrue(torch.equal(value, reference[name]), name)
+                        else:
+                            self.assertEqual(value, reference[name])
+
+    def test_prevalidated_training_does_not_disable_explicit_validation(self):
+        for field, value, message in (
+            ("latents", b"truncated", "wrong-sized latents"),
+            ("poses", np.full((240, 7), np.nan, np.float32).tobytes(), "non-finite poses"),
+            ("prompts", None, "missing prompt"),
+        ):
+            with self.subTest(field=field):
+                path = self.source(field, lengths=(240,), timing_mode="fixed_fps")
+                self.corrupt(path, f"{field}_0_data".encode(), value)
+                dataset = CameraMemoryLMDBDataset(str(path), validate_on_init=False)
+                try:
+                    self.assertEqual(dataset.sequence_lengths.tolist(), [240])
+                finally:
+                    dataset.close()
+                with self.assertRaisesRegex(ValueError, message):
+                    CameraMemoryLMDBDataset(str(path))
+                config = self.training_config()
+                config.data_prevalidated = True
+                for check_records in (False, True):
+                    with self.assertRaisesRegex(ValueError, message):
+                        validate_lmdb(path, config, check_records=check_records)
+                with self.assertRaises(ValueError):
+                    merge_lmdbs([path], self.root / f"rejected-{field}")
+                self.assertFalse((self.root / f"rejected-{field}").exists())
+
+    def test_prevalidated_index_rejects_invalid_required_metadata(self):
+        for field, value in (("lengths", None), ("lengths", b"bad"), ("temporal", b"{")):
+            with self.subTest(field=field, value=value):
+                path = self.source(f"{field}-{value!r}", lengths=(240,), timing_mode="fixed_fps")
+                self.corrupt(path, f"{field}_0_data".encode(), value)
+                with self.assertRaises(ValueError):
+                    CameraMemoryLMDBDataset(str(path), validate_on_init=False)
+        for value in ("false", 1, None):
+            with self.subTest(flag=value), self.assertRaisesRegex(ValueError, "boolean"):
+                CameraMemoryLMDBDataset(str(self.root / "absent"), validate_on_init=value)
 
     def test_temporal_metadata_survives_rank_and_dataset_merging(self):
         self.source(".rank_0", lengths=(240,), rank=True, timing_mode="fixed_fps")

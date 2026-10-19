@@ -120,6 +120,75 @@ bash Wan21/scripts/data_preprocessing/run_stage1_preprocessing.sh
 
 前提是原始数据在整个处理期间保持不变，解码及坏样本判定稳定，硬件、驱动和软件环境相同。已有跳过记录会保留；不能承诺瞬态解码错误、换 GPU 架构/驱动/依赖或旧版非确定性运行也逐位相同。回归测试验证了 CPU 下真实进程中断、跳过/重复/变长窗口、多 rank 顺序、合并恢复及完整键值相等；这不等于已经验证本机八卡的全部数值行为。
 
+### 2.5 显存与流式编码
+
+Stage 2 默认逐条处理视频窗口，但**整条视频保留在 CPU，GPU 只接收当前时间块**：首块 1 帧，之后每块 4 帧，沿用 VAE 原有的跨块特征缓存。不是将各块当成独立视频重新编码；不缩短窗口、不降低分辨率、不改 FP32 计算或输出格式，也不需要增加启动参数。
+
+VAE 的完整 FP32 参数约 0.47 GiB，而一条 493 帧、480×832 的 FP32 输入约 2.20 GiB。流式搬运避免让完整输入常驻显存；中间特征、时序缓存和卷积临时空间仍占显存。2026-10-16 在 GPU 0 只剩约 8.14 GiB 时，完整 493 帧 Sekai 窗口连续两次编码成功，输出逐字节一致；PyTorch 峰值已分配约 5.84 GiB、峰值预留约 7.00 GiB。预留包含已分配，但不包含 CUDA/NCCL 等额外开销，不能把 7 GiB 当成稳定运行所需的最低空闲显存。
+
+GPU 对照样本验证了流式与整段驻 GPU 编码的输出逐字节一致（Sekai 1／17 帧，DL3DV 1／17／125 帧）；未在当前显存条件下完成旧版 493 帧整段驻 GPU 对照，不能将有限样本验证视为所有输入的逐位保证。报告位于 `data/reports/gpu_streaming_20261016/`。
+
+同一显存占用条件下还通过了默认八进程 Shell 的端到端冒烟测试：4 条 Sekai 视频产生 8 个窗口，1 个真实 DL3DV 场景在独立临时目录提供 8 份只读链接以覆盖全部 rank，最终合并 16 条记录并逐条校验；再次执行默认恢复命令成功复用已完成源库。测试 LMDB、只读链接和临时目录均已清理，未改动正式输出；这些测试任务不属于全量预处理进度。
+
+其他进程即使 GPU 利用率为 0%，其显存仍不可借用；若对方增加占用，共用仍可能 OOM。上面的显存数据仅适用于预处理，不代表 Stage 2 训练也能在相同余量下运行。
+
+**代码升级会改变断点 manifest，不能直接续接旧代码的分片。** 本机 2026-10-16 18:56 那次 OOM 留下的八个 Sekai 分片均为 0 条记录；确认仍是这批空分片后，第一次使用本版本需显式重建：
+
+```bash
+RESUME=0 bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+这次启动之后若再中断，恢复默认命令（`RESUME=1`）继续，不能反复使用 `RESUME=0`。已有非空旧版分片时，应使用新的 `OUTPUT_ROOT` 保留旧结果，或在确认可丢弃后显式重建；不会自动绕过 manifest 校验。
+
+### 2.6 CPU 合并、预读与中断清理
+
+合并不运行 VAE，也不需要 GPU。公共合并函数默认为输入 LMDB 开启 `readahead=True`，适用于顺序读取较大的 latent，避免在 3FS 等共享文件系统上逐页等待；两个阶段的 rank 合并和数据集合并均使用此设置。不新增启动参数，不改变记录顺序、数值校验、SHA256 校验或事务同步方式。
+
+若编码已全部完成，仅分布式收尾或合并失败，可使用现有完整分片离线合并，不重新编码：
+
+```bash
+CUDA_VISIBLE_DEVICES='' python Wan21/scripts/data_preprocessing/merge_sekai_ranks.py \
+  --input_dir data/processed/stage2/sekai
+```
+
+合并先写源目录下的 `.data.build-<随机后缀>` 临时库，全部校验及写入成功后才发布为 `data/`，随后清理 `.rank_*` 源分片。正常 Ctrl+C 会清理本次临时库；SIGABRT、SIGKILL 等异常退出可能留下旧临时目录。旧临时库不参与下次合并，不必删除才能重启；确认没有任务使用后，可以清理明确识别出的临时目录，**不要删除已完成的 `.rank_*` 源分片**。
+
+合并本身不从临时库断点恢复：重新启动会从第一条复制，但不会重算 VAE。不要为了重新合并而运行 `RESUME=0`。
+
+预读调整只影响 I/O，不改变已有分片或其 manifest。已有完整分片仍可离线合并；但 `lmdb_utils.py` 包含在代码哈希中，后续使用新代码自动恢复／复用旧版本结果仍会严格检查合同，不会因这次性能调整自动豁免或改写旧 manifest。代码版本不匹配时，先处理兼容性，不要直接丢弃已编码数据。
+
+### 2.7 已完成 Sekai，只继续 DL3DV
+
+在项目根目录、已激活 `mai` 环境的终端运行：
+
+```bash
+DATASETS=dl3dv bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+仍然默认 8 卡、全量数据、流式输入、自动恢复。这个模式只生成或复用 `data/processed/stage2/dl3dv/data`，不进入 Sekai 构建器，不核验其旧代码合同，也不覆盖 combined；不把缺少已知真实 FPS 的 DL3DV 单独发布成完整课程训练库。中断后执行同一条命令继续，不使用 `RESUME=0`。
+
+需要同时保留终端输出和新日志时：
+
+```bash
+mkdir -p logs/stage2
+set -o pipefail
+DATASETS=dl3dv bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh \
+  2>&1 | tee "logs/stage2/dl3dv_$(date +%Y%m%d_%H%M%S).log"
+```
+
+两套源库都准备好后，仅进行 CPU 合并和训练课程校验：
+
+```bash
+BUILD_DATA=0 DATASETS="sekai dl3dv" \
+  bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
+```
+
+本机不要改用 `torchrun --standalone`：该启动方式曾选用不可达的本机域名地址，导致 TCPStore 连接等待 300 秒后失败，编码进程尚未启动。Shell 使用静态 rendezvous、`127.0.0.1` 和 `MASTER_PORT`（默认 29502），不依赖该域名；端口冲突时换一个空闲的 `MASTER_PORT`。
+
+Stage 2 的进程同步只传递完成状态和合并结果，现使用 CPU Gloo，脚本默认绑定 `lo`（可通过 `GLOO_SOCKET_IFNAME` 覆盖）。VAE 仍在 GPU 上以相同 FP32 算法编码；不再使用 NCCL 等待 CPU 磁盘合并。此代码变更仍受严格 manifest 校验约束，不自动修改已有断点。
+
+2026-10-17 已在本机实测默认八卡启动：独立临时目录中的 8 个 DL3DV 任务完成真实 VAE 编码及源库合并，再次运行成功复用源库，有序 LMDB 键值摘要相同。测试使用同一真实场景的 8 份链接覆盖全部 rank，未访问正式 Sekai 构建入口、未创建 combined；临时输入链接和输出已清理。日志及结果保留在 `data/reports/stage2_dl3dv_launch_20261017/`，不计入正式预处理进度。
+
 ## 3. 完成后做一次完整 CPU 校验
 
 ```bash
@@ -130,6 +199,16 @@ CUDA_VISIBLE_DEVICES='' python -m wan_utils.stage2_data \
 ```
 
 这会读取全部 latent／相机记录，检查内容、形状、时基以及训练课程覆盖，不占用 GPU，但需要读取整个 LMDB。
+
+Stage 2 数据读取现在对单个 LMDB 和分片目录均默认启用 `readahead=True`，覆盖训练初始化、训练取样、合并发布前校验及上述独立校验。无需额外开关，原训练命令不变，已有 LMDB 不需要重建。预读仅影响 CPU 文件读取，不改变 latent、相机、采样顺序或校验要求。即使使用 `buffers=True` 检查记录长度，py-lmdb 仍可能预先访问 payload 的页面；开启预读避免在 3FS 上反复逐页等待，但不能将全量预检变成零 I/O。
+
+### 正式训练不重复扫描已校验的数据
+
+当前训练配置默认 `data_prevalidated: true`：信任已完成合并校验且未被修改的 Combined。训练启动只加载 shape、`lengths` 和 `temporal`，建立采样索引；不读取或扫描所有 latent、相机和文本记录。无需为此重新编码、合并或修改启动命令。随后仍会打印课程统计，这表示根据轻量索引生成采样池，不代表又执行了全库内容检查。
+
+这个选项不验证“数据后来是否被改过”。更换或修改 LMDB 后，应先执行上述独立校验，或把 `data_prevalidated` 设为 `false` 恢复严格启动检查；自定义配置未指定此选项时默认也为 `false`。独立校验以及合并发布前校验始终保持严格，不受这个训练选项影响。长度、时基和课程兼容性仍是正确采样的必要条件，不跳过这些轻量检查。
+
+2026-10-19 在本机完整 Combined 的 13,356 条记录上，通过正式训练器测得单进程索引加载和课程采样池准备约 6.6 秒；读取了 13,356 个长度值、13,356 个时间对象及 shape 元数据，没有读取 latent、相机或文本记录。测试在 GPU 初始化前停止，未加载模型或执行训练。这不是八进程完整启动时间保证，模型加载仍需额外时间；测试未修改数据。
 
 根据 2026-10-15 已检查的原始数据，**没有额外解码或编码异常时，预计为 13,356 条记录**：
 
@@ -159,6 +238,7 @@ bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh \
 - `12000` 是一个**有限训练预算示例**，单位是 optimizer step，可以按实验计划调整；不指定时当前默认 `max_steps=0`，会无限训练。
 - 当前配置为每卡 batch 1、梯度累积 2，8 卡有效 batch 为 **`1 × 8 × 2 = 16`**。
 - 训练会读取预处理生成的 `data/processed/stage2/combined/data`。
+- 训练进程先打印 `[Data]` 模式说明；默认显示 `payload checks skipped`，加载长度／时间索引并检查课程覆盖后才初始化 GPU 和模型，不再重复扫描已验收的 latent、相机和文本记录。
 - `STAGE1_CKPT` 指定生成器初始化权重，不需要重新执行 Stage 1 训练。
 - WandB 默认离线记录；训练日志目录由 `LOG_DIR` 指定。
 - 生成器检查点保存在 `CHECKPOINT_DIR` 下的 `checkpoint_model_<step>/model.pt`。

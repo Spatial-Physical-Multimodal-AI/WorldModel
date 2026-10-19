@@ -113,6 +113,19 @@ class PreprocessingTests(unittest.TestCase):
         self.assertIn("broken", output)
         self.assertIn("skip", output.lower())
 
+    def test_stage2_does_not_transfer_the_full_video(self):
+        self.scene("valid")
+        original_to = torch.Tensor.to
+
+        def transfer(tensor, *args, **kwargs):
+            if tensor.ndim == 5 and tensor.shape[1] == 3:
+                raise AssertionError("full video transferred before chunk encoding")
+            return original_to(tensor, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "to", transfer):
+            self.run_builder(long)
+        self.assertEqual(self.count(), 1)
+
     def test_stage1_dl3dv_skips_broken_json(self):
         bad = self.raw / "broken"
         bad.mkdir()

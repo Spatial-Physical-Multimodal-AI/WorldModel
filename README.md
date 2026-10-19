@@ -94,6 +94,8 @@ bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh
 
 两个脚本均支持 `--help` 查看选项；日常启动不需要拼接环境变量。只想强制重做时，使用 `RESUME=0 bash ...`，详见下方恢复说明。
 
+Stage 2 编码默认把整条视频留在 CPU，仅将当前 1／4 帧时间块传入 GPU，并保留 VAE 的跨块特征缓存；不改变 FP32 计算、视频窗口或 latent 格式，不需要额外开关。显存还包括中间特征和卷积临时空间，不能只按 VAE 权重大小估算，也不能只看 GPU 利用率。实测和升级已有断点的说明见 [启动指南](docs/stage2_launch_guide.md#25-显存与流式编码)。
+
 ### Sekai 解压与编码
 
 支持完整 ZIP 或按字节拆分的 `sekai-game-walking.zip.part_*`。解压器直接跨分片读取，不额外拼接一份约 90 GB 的 ZIP；仅提取配对 MP4/NPZ 和 CSV。已有文件必须通过大小及 CRC 校验才会复用。
@@ -136,11 +138,13 @@ BUILD_DATA=0 \
 
 Stage 1 同样支持上述数据集选择及仅合并模式。
 
-若只需要单独编码 DL3DV 辅助源库，可直接运行 `build_long_lmdb.py --dataset dl3dv`，之后与 Sekai 源库合并。Stage 2 Shell 的最终合并会检查完整训练课程，因此 `DATASETS=dl3dv` 不能单独通过默认课程验收；失败不会替换已有合并目标。
+若只需要编码 DL3DV 辅助源库，运行 `DATASETS=dl3dv bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh`。这会只构建／恢复 `dl3dv/data`，不重跑 Sekai，也不生成仅含 DL3DV 的 combined。两套源库就绪后，再用 `BUILD_DATA=0 DATASETS="sekai dl3dv" bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh` 合并并检查完整训练课程；无需再次编码。
+
+Stage 2 Shell 固定使用单机 `127.0.0.1` rendezvous，不使用 `--standalone` 生成的主机名地址。GPU 仍负责 VAE 编码，进程间仅交换完成状态的通信改用 CPU Gloo，默认 `GLOO_SOCKET_IFNAME=lo`，避免在耗时 CPU 合并期间等待 NCCL。
 
 | 环境变量 | 默认值 | 含义 |
 |----------|--------|------|
-| `DATASETS` | `sekai dl3dv` | 要构建/合并的数据集；允许只选一个 |
+| `DATASETS` | `sekai dl3dv` | 要构建/合并的数据集；Stage 2 单选 `dl3dv` 编码时只生成辅助源库，保留 combined |
 | `NUM_GPUS` | `8` | 单节点编码进程数 |
 | `CUDA_VISIBLE_DEVICES` | `0,1,2,3,4,5,6,7` | 使用的 GPU 编号；保留调用者显式设置的值 |
 | `BUILD_DATA` | `1` | `0` 时仅合并已有源库；避免与 Conda 编译环境的 `BUILD` 变量冲突 |
@@ -265,6 +269,10 @@ python -m wan_utils.stage2_data \
 ```
 
 常规预检检查训练配置、每条记录的字节数、相机有效性及课程覆盖；`--check_records` 额外逐条读取隐变量，检查 NaN/Inf。大数据集建议在正式训练前做一次完整 CPU 检查，而不是到随机采中坏记录后才浪费训练。训练模块导入不再提前初始化 CUDA，参数校验先于模型加载；纯 latent 的 Stage 2 训练不加载未使用的 VAE。
+
+Stage 2 的 [CameraMemoryLMDBDataset](Wan21/wan_utils/dataset.py) 对单库和分片库均默认开启 LMDB 预读，训练初始化、实际取样、合并后的课程校验和独立 CPU 校验使用相同设置，无需新增启动参数。`buffers=True` 只避免 Python 数据复制，py-lmdb 仍可能触及大 value 的全部页面，因此元数据扫描也需要预读。此调整不改变样本数值、采样或校验规则，不需要重新预处理已有数据；预读使用 CPU 文件缓存，不增加 GPU 显存占用。全量预检仍需读取数据，耗时取决于存储吞吐和并发读者数。
+
+正式 Stage 2 [训练配置](Wan21/configs/causal_camera_memory.yaml)默认设置 `data_prevalidated: true`，用于已完成合并校验且未被修改的 Combined：训练启动只读取 shape、逐条 `lengths` 和 `temporal`，不再重复扫描 latent、相机或文本记录。长度／时间索引用于课程采样，仍会检查其格式和课程配置兼容性；训练取样、损失及输出不变。启动日志会明确显示 `payload checks skipped`，这不是自动的完整性认证。更换或修改数据后，应先独立校验，或把此配置设为 `false`；未设置该选项时默认为 `false`。数据集 API 保持严格初始化默认值，独立校验和合并发布前校验始终检查记录，不受训练选项影响。
 
 校验报告分别列出每档的完整时域池和辅助池。仅证明某一档有可用数据不代表训练规模足够，正式实验仍需更多独立场景与长轨迹。
 

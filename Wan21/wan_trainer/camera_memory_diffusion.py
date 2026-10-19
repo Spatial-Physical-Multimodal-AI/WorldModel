@@ -31,13 +31,19 @@ class Trainer:
         self.accumulation = int(config.grad_accum_steps)
         self.horizon_frames = list(config.horizon_frames)
         self.horizon_steps = list(config.horizon_steps)
+        prevalidated = getattr(config, "data_prevalidated", False)
+        if int(os.environ.get("RANK", 0)) == 0:
+            mode = ("prevalidated; loading lengths/timing only, payload checks skipped"
+                    if prevalidated else "validating records and loading lengths/timing")
+            print(f"[Data] {mode}: {config.data_path}", flush=True)
         self.dataset = CameraMemoryLMDBDataset(
             config.data_path, memory_frames=config.memory_frames,
             temporal_context_size=config.temporal_context_size, pred_latent_size=config.pred_latent_size,
             memory_strategy=config.memory_strategy, bank_capacity=config.memory_bank_capacity,
             memory_ridge=config.memory_ridge, include_replay=True,
             replay_chunks=config.replay_chunks, include_bootstrap=True,
-            horizon_tail_probability=config.horizon_tail_probability)
+            horizon_tail_probability=config.horizon_tail_probability,
+            validate_on_init=not prevalidated)
         try:
             self.eligible_indices = self.dataset.validate_curriculum(config)
         except ValueError:

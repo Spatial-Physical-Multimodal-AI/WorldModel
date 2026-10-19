@@ -557,9 +557,12 @@ class ResumeBuilderTests(unittest.TestCase):
                 stack.enter_context(contextlib.redirect_stdout(output_text))
                 stack.enter_context(contextlib.redirect_stderr(output_text))
                 if defer_merge:
-                    stack.enter_context(mock.patch.object(torch.distributed, "init_process_group"))
+                    group_init = stack.enter_context(
+                        mock.patch.object(torch.distributed, "init_process_group"))
                     stack.enter_context(mock.patch.object(module, "finish_build"))
                 module.main()
+                if defer_merge and module is long and world_size > 1:
+                    group_init.assert_called_once_with(backend="gloo", timeout=timedelta(hours=4))
                 return encoded.call_count, output_text.getvalue()
         finally:
             for name, value in previous:
@@ -742,13 +745,15 @@ class ResumeBuilderTests(unittest.TestCase):
             stub.write_text(
                 f"#!{sys.executable}\nimport json, os, sys\n"
                 "with open(os.environ['RESUME_TEST_TRACE'], 'a') as f:\n"
-                "    f.write(json.dumps({'argv': sys.argv, 'gpus': os.environ.get('CUDA_VISIBLE_DEVICES')}) + '\\n')\n")
+                "    f.write(json.dumps({'argv': sys.argv, 'gpus': os.environ.get('CUDA_VISIBLE_DEVICES'), "
+                "'gloo': os.environ.get('GLOO_SOCKET_IFNAME')}) + '\\n')\n")
             stub.chmod(0o755)
         variables = {
             "NUM_GPUS", "RESUME", "DATASETS", "BUILD_DATA", "EXTRACT_SEKAI", "OUTPUT_ROOT",
             "SEKAI_DIR", "SEKAI_CSV", "DL3DV_DIR", "VAE_PATH", "CONFIG_PATH",
             "MAX_VIDEOS", "MAX_SCENES", "TARGET_H", "TARGET_W", "TARGET_FPS",
-            "TARGET_FRAMES", "MIN_LATENTS", "CUDA_VISIBLE_DEVICES",
+            "TARGET_FRAMES", "MIN_LATENTS", "CUDA_VISIBLE_DEVICES", "GLOO_SOCKET_IFNAME",
+            "MASTER_PORT",
         }
         env = {
             **{key: value for key, value in os.environ.items() if key not in variables},
@@ -771,6 +776,12 @@ class ResumeBuilderTests(unittest.TestCase):
                     call = item["argv"]
                     self.assertEqual(item["gpus"], "0,1,2,3,4,5,6,7")
                     self.assertIn("--nproc_per_node=8", call)
+                    if stage == 2:
+                        self.assertIn("--rdzv_backend=static", call)
+                        self.assertIn("--master_addr=127.0.0.1", call)
+                        self.assertIn("--master_port=29502", call)
+                        self.assertNotIn("--standalone", call)
+                        self.assertEqual(item["gloo"], "lo")
                     self.assertIn("--resume", call)
                     self.assertNotIn("--verify_legacy", call)
                     self.assertNotIn("--overwrite", call)
@@ -782,6 +793,39 @@ class ResumeBuilderTests(unittest.TestCase):
                                  "data/raw/sekai-game-walking/train/sekai-game-walking.csv")
                 self.assertIn("--overwrite", calls[-1]["argv"])
                 self.assertIn(f"data/processed/stage{stage}/combined/data", calls[-1]["argv"])
+
+    def test_stage2_dl3dv_only_build_leaves_combined_untouched(self):
+        output = self.root / "out"
+        combined = output / "combined/data"
+        combined.mkdir(parents=True)
+        marker = combined / "keep"
+        marker.write_bytes(b"existing combined output")
+        result, calls = self.run_shell(2, overrides={
+            "DATASETS": "dl3dv", "OUTPUT_ROOT": str(output),
+            "MASTER_PORT": "29872", "GLOO_SOCKET_IFNAME": "test-interface",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        call = calls[0]["argv"]
+        self.assertEqual(Path(call[0]).name, "torchrun")
+        self.assertEqual(call[call.index("--dataset") + 1], "dl3dv")
+        self.assertIn("--resume", call)
+        self.assertIn("--nproc_per_node=8", call)
+        self.assertIn("--master_port=29872", call)
+        self.assertEqual(calls[0]["gloo"], "test-interface")
+        self.assertIn("DL3DV source ready", result.stdout)
+        self.assertIn("BUILD_DATA=0", result.stdout)
+        self.assertEqual(marker.read_bytes(), b"existing combined output")
+
+        result, calls = self.run_shell(2, overrides={
+            "BUILD_DATA": "0", "DATASETS": "sekai dl3dv", "OUTPUT_ROOT": str(output),
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("merge_v2_lmdb.py", calls[0]["argv"][1])
+        self.assertIn(str(output / "sekai/data"), calls[0]["argv"])
+        self.assertIn(str(output / "dl3dv/data"), calls[0]["argv"])
+        self.assertIn("--training_config", calls[0]["argv"])
 
     def test_shell_optional_restart_subset_and_merge_only_modes(self):
         output = self.root / "out"

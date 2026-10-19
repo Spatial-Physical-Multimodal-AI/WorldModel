@@ -39,6 +39,8 @@ model_kwargs:
   use_camera: True
 generator_ckpt: checkpoints/stage1/8000/model.pt
 data_path: data/processed/stage2/combined/data
+# Trust this published dataset; set false for unvalidated or modified data.
+data_prevalidated: true
 teacher_forcing: false
 noise_augmentation_max_timestep: 0
 memory_strategy: complementary

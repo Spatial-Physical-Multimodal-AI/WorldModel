@@ -55,6 +55,8 @@ def training_resolution(config):
 def validate_training_config(config):
     data_requirements(config)
     training_resolution(config)
+    if type(getattr(config, "data_prevalidated", False)) is not bool:
+        raise ValueError("data_prevalidated must be a boolean")
     steps = list(config.horizon_steps)
     if (len(steps) != len(config.horizon_frames) or not steps or steps[0] != 0
             or any(type(step) is not int or step < 0 for step in steps)
@@ -197,7 +199,7 @@ def validate_lmdb(data_path, config, check_records=False):
     dataset = CameraMemoryLMDBDataset(
         str(data_path), memory_frames=config.memory_frames,
         temporal_context_size=config.temporal_context_size, pred_latent_size=config.pred_latent_size,
-        include_replay=True, replay_chunks=config.replay_chunks)
+        include_replay=True, replay_chunks=config.replay_chunks, validate_on_init=True)
     try:
         eligible = dataset.validate_curriculum(config)
         if check_records:

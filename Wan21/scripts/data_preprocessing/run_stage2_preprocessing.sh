@@ -5,6 +5,7 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_ROOT"
 export PYTHONPATH="$PWD/Wan21:$PWD/shared${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 
 NUM_GPUS=${NUM_GPUS:-8}
 RESUME=${RESUME:-1}
@@ -26,6 +27,7 @@ RESUME=1          Continue checkpoints, reuse completed data, or start if absent
 RESUME=0          Discard rank checkpoints and rebuild the selected datasets.
 NUM_GPUS=8        GPU process count; CUDA_VISIBLE_DEVICES selects the devices.
 DATASETS="sekai dl3dv"   Dataset selection.
+DATASETS=dl3dv    Build/resume only the DL3DV source; leave combined untouched.
 OUTPUT_ROOT=data/processed/stage2
 MAX_VIDEOS=0 MAX_SCENES=0   Full inputs; use a separate OUTPUT_ROOT for small tests.
 BUILD_DATA=0      Merge existing source datasets without encoding.
@@ -35,6 +37,8 @@ CONFIG_PATH=Wan21/configs/causal_camera_memory.yaml
 FPS, resolution and window lengths come from this training configuration.
 Other overrides: SEKAI_DIR, SEKAI_CSV (empty disables CSV), DL3DV_DIR, VAE_PATH,
 TARGET_H, TARGET_W, TARGET_FPS, TARGET_FRAMES, MIN_LATENTS, MASTER_PORT.
+Single-node rendezvous uses 127.0.0.1; status communication uses Gloo on lo
+(override GLOO_SOCKET_IFNAME if needed). GPU encoding is unchanged.
 Extra CLI arguments are passed to both builds.
 Only rebuild when no training process is reading these output databases.
 EOF
@@ -77,7 +81,8 @@ for dataset in "${datasets[@]}"; do
     else
       args=(--data_dir "$DL3DV_DIR" --max_videos "${MAX_SCENES:-0}")
     fi
-    torchrun --nnodes=1 --master_addr=127.0.0.1 --master_port="${MASTER_PORT:-29502}" \
+    torchrun --nnodes=1 --rdzv_backend=static \
+      --master_addr=127.0.0.1 --master_port="${MASTER_PORT:-29502}" \
       --nproc_per_node="$NUM_GPUS" \
       Wan21/scripts/data_preprocessing/build_long_lmdb.py \
       --dataset "$dataset" "${args[@]}" --output_dir "$OUTPUT_ROOT/$dataset" \
@@ -85,6 +90,12 @@ for dataset in "${datasets[@]}"; do
   fi
   sources+=(--src "$OUTPUT_ROOT/$dataset/data")
 done
+if [[ "$BUILD_DATA" == 1 && "${#datasets[@]}" == 1 && "${datasets[0]}" == dl3dv ]]; then
+  echo "DL3DV source ready: $OUTPUT_ROOT/dl3dv/data; combined was not changed."
+  echo "After both sources are ready, merge them with the same OUTPUT_ROOT:"
+  echo 'BUILD_DATA=0 DATASETS="sekai dl3dv" bash Wan21/scripts/data_preprocessing/run_stage2_preprocessing.sh'
+  exit 0
+fi
 python Wan21/scripts/data_preprocessing/merge_v2_lmdb.py \
   "${sources[@]}" --dst "$OUTPUT_ROOT/combined/data" --overwrite \
   --training_config "$CONFIG_PATH"

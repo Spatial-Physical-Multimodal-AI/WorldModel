@@ -470,6 +470,8 @@ class CameraMemoryLMDBDataset(Dataset):
 
     ``data_path`` may be a single LMDB (contains ``data.mdb``) or a sharded parent
     directory of LMDB subdirectories (same convention as ``CameraLatentLMDBDataset``).
+    ``validate_on_init=False`` trusts previously validated records and loads only
+    shapes, lengths and timing for sampling, without reading record payloads.
     """
 
     def __init__(self, data_path: str, max_pair: int = int(1e8),
@@ -480,7 +482,10 @@ class CameraMemoryLMDBDataset(Dataset):
                  select_prob: float = 0.8, memory_strategy: str = "complementary",
                  bank_capacity: int = 16, memory_ridge: float = 0.05,
                  include_replay: bool = False, replay_chunks: int = 1,
-                 include_bootstrap: bool = False, horizon_tail_probability: float = 0.0):
+                 include_bootstrap: bool = False, horizon_tail_probability: float = 0.0,
+                 validate_on_init: bool = True):
+        if type(validate_on_init) is not bool:
+            raise ValueError("validate_on_init must be a boolean")
         self.memory_frames = memory_frames
         self.temporal_context_size = temporal_context_size
         self.pred_latent_size = pred_latent_size
@@ -508,7 +513,7 @@ class CameraMemoryLMDBDataset(Dataset):
         if os.path.isfile(os.path.join(data_path, "data.mdb")):
             self._sharded = False
             self.env = lmdb.open(data_path, readonly=True, lock=False,
-                                 readahead=False, meminit=False)
+                                 readahead=True, meminit=False)
             with self.env.begin() as txn:
                 has_lengths = txn.get(b"lengths_shape") is not None
             if not has_lengths:
@@ -536,7 +541,7 @@ class CameraMemoryLMDBDataset(Dataset):
                 if not os.path.isfile(os.path.join(sub, "data.mdb")):
                     continue
                 env = lmdb.open(sub, readonly=True, lock=False,
-                                readahead=False, meminit=False)
+                                readahead=True, meminit=False)
                 with env.begin() as txn:
                     has_lengths = txn.get(b"lengths_shape") is not None
                 if not has_lengths:
@@ -560,13 +565,13 @@ class CameraMemoryLMDBDataset(Dataset):
         self.sequence_lengths = []
         self.temporal_metadata = []
         try:
-            self._scan_metadata()
+            self._scan_metadata(validate_records=validate_on_init)
         except (ValueError, UnicodeError, lmdb.Error):
             self.close()
             raise
         self.sequence_lengths = np.asarray(self.sequence_lengths, dtype=np.int64)
 
-    def _scan_metadata(self):
+    def _scan_metadata(self, validate_records=True):
         environments = self.envs if self._sharded else [self.env]
         for env in environments:
             shapes = {name: get_array_shape_from_lmdb(env, name)
@@ -583,7 +588,7 @@ class CameraMemoryLMDBDataset(Dataset):
                 env, spatial = self.envs[shard], self._spatial_shapes[shard]
             else:
                 env, local, spatial = self.env, index, self.spatial_shape
-            # LMDB buffers let the size check avoid copying or scanning latent payloads.
+            # Buffers avoid Python copies, but py-lmdb may still prefault every value page.
             with env.begin(buffers=True) as txn:
                 raw_length = txn.get(f"lengths_{local}_data".encode())
                 if raw_length is None or len(raw_length) != 4:
@@ -591,24 +596,25 @@ class CameraMemoryLMDBDataset(Dataset):
                 length = int(np.frombuffer(raw_length, dtype=np.int32)[0])
                 if length < self.window_frames:
                     raise ValueError(f"trajectory {index} is shorter than the memory window")
-                for name, size in (("latents", length * int(np.prod(spatial)) * 2),
-                                   ("poses", length * 7 * 4), ("intrinsics", 4 * 4)):
-                    value = txn.get(f"{name}_{local}_data".encode())
-                    if value is None or len(value) != size:
-                        raise ValueError(f"{env.path()}/sample {local}: missing or wrong-sized {name}")
-                    if name != "latents":
-                        array = np.frombuffer(value, np.float32)
-                        if not np.isfinite(array).all():
-                            raise ValueError(f"{env.path()}/sample {local}: non-finite {name}")
-                        if name == "intrinsics" and np.any(array[:2] <= 0):
-                            raise ValueError(f"{env.path()}/sample {local}: non-positive focal length")
-                        if name == "poses" and not np.allclose(
-                                np.linalg.norm(array.reshape(length, 7)[:, 3:], axis=1), 1, atol=1e-3):
-                            raise ValueError(f"{env.path()}/sample {local}: invalid camera quaternion")
-                prompt = txn.get(f"prompts_{local}_data".encode())
-                if prompt is None:
-                    raise ValueError(f"{env.path()}/sample {local}: missing prompt")
-                bytes(prompt).decode("utf-8")
+                if validate_records:
+                    for name, size in (("latents", length * int(np.prod(spatial)) * 2),
+                                       ("poses", length * 7 * 4), ("intrinsics", 4 * 4)):
+                        value = txn.get(f"{name}_{local}_data".encode())
+                        if value is None or len(value) != size:
+                            raise ValueError(f"{env.path()}/sample {local}: missing or wrong-sized {name}")
+                        if name != "latents":
+                            array = np.frombuffer(value, np.float32)
+                            if not np.isfinite(array).all():
+                                raise ValueError(f"{env.path()}/sample {local}: non-finite {name}")
+                            if name == "intrinsics" and np.any(array[:2] <= 0):
+                                raise ValueError(f"{env.path()}/sample {local}: non-positive focal length")
+                            if name == "poses" and not np.allclose(
+                                    np.linalg.norm(array.reshape(length, 7)[:, 3:], axis=1), 1, atol=1e-3):
+                                raise ValueError(f"{env.path()}/sample {local}: invalid camera quaternion")
+                    prompt = txn.get(f"prompts_{local}_data".encode())
+                    if prompt is None:
+                        raise ValueError(f"{env.path()}/sample {local}: missing prompt")
+                    bytes(prompt).decode("utf-8")
                 raw_timing = txn.get(f"temporal_{local}_data".encode())
                 self.sequence_lengths.append(length)
                 self.temporal_metadata.append(

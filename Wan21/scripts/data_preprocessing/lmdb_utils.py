@@ -202,7 +202,7 @@ def merge_lmdbs(sources, destination, *, overwrite=False, rank_shards=False, val
     with ExitStack() as stack:
         envs = [
             stack.enter_context(lmdb.open(str(source), readonly=True, lock=False,
-                                         readahead=False, meminit=False))
+                                         readahead=True, meminit=False))
             for source in sources
         ]
         headers = [_metadata(env, rank_shards) for env in envs]

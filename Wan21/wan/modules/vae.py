@@ -515,21 +515,23 @@ class WanVAE_(nn.Module):
         return x_recon, mu, log_var
 
     def encode(self, x, scale):
+        """Keep CPU inputs on the host, transferring only each temporal chunk."""
         self.clear_cache()
         # cache
         t = x.shape[2]
+        device = self.conv1.weight.device
         iter_ = 1 + (t - 1) // 4
         # 对encode输入的x，按时间拆分为1、4、4、4....
         for i in range(iter_):
             self._enc_conv_idx = [0]
             if i == 0:
                 out = self.encoder(
-                    x[:, :, :1, :, :],
+                    x[:, :, :1, :, :].to(device),
                     feat_cache=self._enc_feat_map,
                     feat_idx=self._enc_conv_idx)
             else:
                 out_ = self.encoder(
-                    x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :],
+                    x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :].to(device),
                     feat_cache=self._enc_feat_map,
                     feat_idx=self._enc_conv_idx)
                 out = torch.cat([out, out_], 2)

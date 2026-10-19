@@ -87,7 +87,7 @@ class WanVAE:
     @torch.no_grad()
     def encode(self, pixel):
         scale = [self.mean.to(self.device), 1.0 / self.std.to(self.device)]
-        z = self.model.encode(pixel.to(self.device), scale).float()
+        z = self.model.encode(pixel, scale).float()
         z = z.permute(0, 2, 1, 3, 4)  # (1,16,F,H,W) -> (1,F,16,H,W)
         return z.half()
 
@@ -313,8 +313,8 @@ def main():
         if world_size > 1:
             import torch.distributed as dist, datetime
             torch.cuda.set_device(device_idx)
-            backend = "gloo" if procs_per_gpu > 1 else "nccl"
-            dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=4))
+            # Only status objects are exchanged; keep long CPU merge waits off CUDA.
+            dist.init_process_group(backend="gloo", timeout=datetime.timedelta(hours=4))
 
         vae = WanVAE(args.vae_path, device) if checkpoint.next_job < len(shard) else None
         t0, initial_count = time.time(), checkpoint.count
@@ -332,7 +332,7 @@ def main():
                 else:
                     tensor = load_dl3dv_frames(path_or_dir, meta["frames"], args.target_h, args.target_w)
                     intrinsics, poses = camera_dl3dv_long(meta, n_latent)
-                pixel = tensor.unsqueeze(0).to(device)
+                pixel = tensor.unsqueeze(0)
                 del tensor; tensor = None
                 latent_np = vae.encode(pixel).cpu().numpy()[0]
                 del pixel; pixel = None

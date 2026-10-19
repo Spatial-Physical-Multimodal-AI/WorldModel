@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import os
 import subprocess
@@ -237,9 +239,49 @@ class Stage2CameraTrainingTests(unittest.TestCase):
             {"image_or_video_shape": [1, 24, 16, 59, 104]},
             {"gc_interval": 0}, {"grad_accum_steps": 0}, {"horizon_steps": [0, 1000]},
             {"beta1": 1.0}, {"weight_decay": -0.01},
+            {"data_prevalidated": "true"}, {"data_prevalidated": 1},
+            {"data_prevalidated": None},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 validate_training_config(OmegaConf.merge(valid, changes))
+
+    def test_training_skips_record_rescan_only_when_prevalidated(self):
+        import wan_trainer.camera_memory_diffusion as trainer
+
+        self.assertIs(config().data_prevalidated, True)
+        previous_matmul = torch.backends.cuda.matmul.allow_tf32
+        previous_cudnn = torch.backends.cudnn.allow_tf32
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                checkpoint = Path(directory) / "model.pt"
+                checkpoint.touch()
+                for prevalidated in (True, False, None):
+                    with self.subTest(prevalidated=prevalidated):
+                        args = config()
+                        args.generator_ckpt = str(checkpoint)
+                        if prevalidated is None:
+                            del args.data_prevalidated
+                        else:
+                            args.data_prevalidated = prevalidated
+                        output = io.StringIO()
+                        with (
+                            mock.patch.object(trainer, "CameraMemoryLMDBDataset") as dataset,
+                            mock.patch.object(trainer, "report_coverage"),
+                            mock.patch.object(trainer, "launch_distributed_job",
+                                              side_effect=RuntimeError("stop before CUDA")),
+                            mock.patch.dict(os.environ, {"RANK": "0"}),
+                            redirect_stdout(output),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "stop before CUDA"):
+                                trainer.Trainer(args)
+                        self.assertIs(
+                            dataset.call_args.kwargs["validate_on_init"], prevalidated is not True)
+                        dataset.return_value.validate_curriculum.assert_called_once_with(args)
+                        self.assertEqual("payload checks skipped" in output.getvalue(),
+                                         prevalidated is True)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = previous_matmul
+            torch.backends.cudnn.allow_tf32 = previous_cudnn
 
     def test_launcher_respects_config_checkpoint_unless_explicitly_overridden(self):
         with tempfile.TemporaryDirectory() as directory:
