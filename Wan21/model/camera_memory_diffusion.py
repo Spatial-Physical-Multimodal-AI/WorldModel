@@ -1,4 +1,4 @@
-"""Stage 2 continuation with complementary memory and detached rollout rehearsal."""
+"""Stage 2 continuation with complementary memory and paired history reconstruction."""
 
 import torch
 
@@ -19,11 +19,14 @@ class CameraMemoryDiffusion(CameraCausalDiffusion):
         self.memory_sigma_max = getattr(args, "memory_sigma_max", 0.15)
         self.recent_sigma_max = getattr(args, "recent_sigma_max", 0.08)
         self.clean_memory_prob = getattr(args, "clean_memory_prob", 0.25)
-        self.replay_steps = getattr(args, "replay_denoising_steps", 8)
-        self.inference_memory_sigma = getattr(args, "inference_memory_sigma", 0.03)
+        self.replay_steps = getattr(args, "replay_denoising_steps", 4)
+        self.replay_start_sigma = getattr(args, "replay_start_sigma", 0.2)
+        self.inference_memory_sigma = getattr(args, "inference_memory_sigma", 0.0)
         if not (0 <= self.recent_sigma_max <= self.memory_sigma_max < 1
                 and 0 <= self.clean_memory_prob <= 1):
             raise ValueError("invalid memory corruption schedule")
+        if not 0 < self.replay_start_sigma < 1:
+            raise ValueError("paired history replay requires replay_start_sigma in (0,1)")
         if self.memory_frames % self.pred_latent_size or self.pred_latent_size != self.num_frame_per_block:
             raise ValueError("memory and prediction sizes must align with the model's temporal blocks")
 
@@ -68,9 +71,8 @@ class CameraMemoryDiffusion(CameraCausalDiffusion):
                     steps=self.replay_steps, shift=self.timestep_shift,
                     memory_sigma=self.inference_memory_sigma,
                     memory_frame_indices=previous_indices[:, :prefix],
-                    unconditional_dict=unconditional_dict or None,
-                    guidance_scale=self.guidance_scale)
-                generated_history.append((previous_indices[:, prefix:], generated.detach()))
+                    initial_clean=previous[:, prefix:], start_sigma=self.replay_start_sigma)
+                generated_history.append((previous_indices[:, prefix:], generated.to(previous.dtype).detach()))
             context = replace_generated_history(context, frame_indices[:, :prefix], generated_history)
 
         noise = torch.randn_like(clean_latent)

@@ -52,11 +52,12 @@ memory_ridge: 0.05
 memory_sigma_max: 0.15
 recent_sigma_max: 0.08
 clean_memory_prob: 0.25
-inference_memory_sigma: 0.03
+inference_memory_sigma: 0.0
 sampling_steps: 30
 bootstrap_probability: 0.15
 replay_chunks: 2
-replay_denoising_steps: 8
+replay_denoising_steps: 4
+replay_start_sigma: 0.2
 replay_start_step: 1000
 replay_ramp_steps: 2000
 replay_probability: 0.25

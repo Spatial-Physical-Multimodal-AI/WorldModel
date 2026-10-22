@@ -22,7 +22,9 @@ parser.add_argument("--config_path", type=str, help="Path to the config file")
 parser.add_argument("--checkpoint_path", type=str, help="Path to the checkpoint folder")
 parser.add_argument("--data_path", type=str, help="Path to the dataset")
 parser.add_argument("--output_folder", type=str, help="Output folder")
-parser.add_argument("--num_output_frames", type=int, default=20, help="Number of overlap frames between sliding windows")
+parser.add_argument("--num_output_frames", type=int, default=20,
+                    help="Output latent frames, not video frames; Stage 2 requires a multiple of 4 "
+                         "(124 latents = 493 video frames at 16 FPS)")
 parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA parameters")
 parser.add_argument("--seed", type=int, default=0, help="Random seed")
 parser.add_argument("--i2v", action="store_true", help="Whether to perform I2V (or T2V by default)")
@@ -371,6 +373,25 @@ for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
     output_path = os.path.join(args.output_folder, f'{prompt[:100]}{traj_suffix}.mp4')
     if not (args.sp_size > 1 and local_rank != 0):
         write_video(output_path, video[0], fps=float(config.video_fps) if is_memory else 16)
+        if is_memory:
+            manifest = {
+                "version": 1, "checkpoint": args.checkpoint_path, "seed": args.seed,
+                "prompt": prompts[0], "negative_prompt": config.negative_prompt,
+                "latent_frames": int(latents.shape[1]), "video_frames": int(video.shape[1]),
+                "fps": float(config.video_fps), "sampling_steps": int(config.sampling_steps),
+                "guidance_scale": float(config.guidance_scale),
+                "inference_memory_sigma": float(config.inference_memory_sigma),
+                "solver_state_dtype": "float32", "model_dtype": str(next(pipeline.generator.parameters()).dtype),
+                "memory_strategy": config.memory_strategy, "memory_frames": int(config.memory_frames),
+                "pred_latent_size": int(config.pred_latent_size),
+                "trajectory": args.trajectory, "trajectory_npz": args.trajectory_npz,
+                "trajectory_path": args.trajectory_path, "intrinsics": args.intrinsics,
+                "trajectory_source_fps": args.trajectory_source_fps,
+                "trajectory_start_frame": args.trajectory_start_frame,
+                "memory_frame_indices": pipeline.last_memory_indices,
+            }
+            with open(os.path.splitext(output_path)[0] + ".json", "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle, indent=2, ensure_ascii=False)
     if dist.is_initialized():
         dist.barrier()
 

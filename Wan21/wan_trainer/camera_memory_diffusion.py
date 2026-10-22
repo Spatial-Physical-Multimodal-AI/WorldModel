@@ -149,15 +149,12 @@ class Trainer:
                     prompts[index] = self.config.negative_prompt
             with torch.no_grad():
                 conditional = self.model.text_encoder(text_prompts=prompts)
-                unconditional = (self.model.text_encoder(
-                    text_prompts=[self.config.negative_prompt] * len(prompts))
-                    if use_replay and self.config.guidance_scale != 1 else {})
             sync = (nullcontext() if micro_step == self.accumulation - 1
                     else self.model.generator.no_sync())
             with sync:
                 loss, metrics = self.model.generator_loss(
                     image_or_video_shape=list(tensors["clean_latent"].shape),
-                    conditional_dict=conditional, unconditional_dict=unconditional,
+                    conditional_dict=conditional, unconditional_dict={},
                     clean_latent=tensors["clean_latent"], viewmats=tensors["viewmats"], Ks=tensors["Ks"],
                     memory_mask=tensors["memory_mask"], frame_indices=tensors["frame_indices"],
                     replay_dict=tensors, use_replay=use_replay,

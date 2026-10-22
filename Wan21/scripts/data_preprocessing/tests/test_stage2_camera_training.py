@@ -53,6 +53,7 @@ class RecordingGenerator(torch.nn.Module):
         self.model = torch.nn.Identity()
         self.use_camera = True
         self.calls = []
+        self.inputs = []
         self.scheduler = FlowMatchScheduler(shift=5, sigma_min=0, extra_one_step=True)
         self.scheduler.set_timesteps(1000, training=True)
 
@@ -65,6 +66,7 @@ class RecordingGenerator(torch.nn.Module):
         if flow.requires_grad:
             flow.retain_grad()
         self.calls.append((viewmats.detach().clone(), memory_prefix_frames, flow))
+        self.inputs.append((noisy_image_or_video.detach().clone(), timestep.detach().clone()))
         return flow, noisy_image_or_video - flow
 
 
@@ -209,6 +211,7 @@ class Stage2CameraTrainingTests(unittest.TestCase):
         memory_mask = torch.arange(24)[None] < 20
         for prefix, replay in [(0, False), (4, False), (16, False), (None, False), (None, True)]:
             generator.calls.clear()
+            generator.inputs.clear()
             generator.zero_grad()
             loss, metrics = model.generator_loss(
                 list(clean.shape), {}, {}, clean, viewmats=cameras[:, indices[0]],
@@ -226,6 +229,49 @@ class Stage2CameraTrainingTests(unittest.TestCase):
             if replay:
                 self.assertEqual(len(generator.calls), 5)
                 self.assertTrue(all(not flow.requires_grad for _, _, flow in generator.calls[:-1]))
+                self.assertAlmostEqual(generator.inputs[0][1][0, -1].item(), 200, places=4)
+                self.assertAlmostEqual(generator.inputs[2][1][0, -1].item(), 200, places=4)
+
+    def test_reconstruction_replay_uses_only_paired_past_without_cfg(self):
+        generator = RecordingGenerator()
+        args = config()
+        args.guidance_scale = 8
+        model = CameraMemoryDiffusion.__new__(CameraMemoryDiffusion)
+        torch.nn.Module.__init__(model)
+        model.args, model.device, model.dtype = args, torch.device("cpu"), torch.float32
+        model.generator = generator
+        model.scheduler = generator.scheduler
+        for name in ("memory_frames", "pred_latent_size", "memory_sigma_max", "recent_sigma_max",
+                     "clean_memory_prob", "inference_memory_sigma", "num_train_timestep",
+                     "num_frame_per_block", "timestep_shift", "guidance_scale", "replay_start_sigma"):
+            setattr(model, name, getattr(args, name))
+        model.replay_steps = 2
+        model.independent_first_frame = False
+        sequence = torch.randn(1, 32, 16, 2, 2)
+        indices = torch.tensor([[*range(4), *range(12, 32)]])
+        previous = torch.tensor([[[*range(24)], [*range(4), *range(8, 28)]]])
+        cameras = torch.eye(4)[None, None].repeat(1, 32, 1, 1)
+        intrinsics = torch.eye(3)[None, None].repeat(1, 32, 1, 1)
+        replay = {
+            "replay_latent": sequence[:, previous[0]],
+            "replay_frame_indices": previous,
+            "replay_viewmats": cameras[:, previous[0]], "replay_Ks": intrinsics[:, previous[0]],
+        }
+        snapshots = []
+        for future in (sequence, sequence.clone()):
+            if snapshots:
+                future[:, 28:] += 100
+            generator.inputs.clear()
+            torch.manual_seed(19)
+            model.generator_loss(
+                [1, 24, 16, 2, 2], {}, {"unused_unconditional": True},
+                future[:, indices[0]], viewmats=cameras[:, indices[0]], Ks=intrinsics[:, indices[0]],
+                memory_mask=torch.arange(24)[None] < 20, frame_indices=indices,
+                replay_dict=replay, use_replay=True)
+            self.assertEqual(len(generator.inputs), 5)
+            snapshots.append([window for window, _ in generator.inputs[:4]])
+        for reference, actual in zip(*snapshots):
+            self.assertTrue(torch.equal(reference, actual))
 
     def test_bad_budgets_and_training_modes_fail_before_model_loading(self):
         valid = config()
@@ -241,6 +287,8 @@ class Stage2CameraTrainingTests(unittest.TestCase):
             {"beta1": 1.0}, {"weight_decay": -0.01},
             {"data_prevalidated": "true"}, {"data_prevalidated": 1},
             {"data_prevalidated": None},
+            {"replay_start_sigma": 0}, {"replay_start_sigma": 1},
+            {"replay_start_sigma": float("nan")}, {"replay_start_sigma": "0.2"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 validate_training_config(OmegaConf.merge(valid, changes))

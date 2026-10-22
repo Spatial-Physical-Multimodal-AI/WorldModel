@@ -82,6 +82,9 @@ def validate_training_config(config):
                  "horizon_tail_probability", "clean_memory_prob"):
         if not 0 <= getattr(config, name) <= 1:
             raise ValueError(f"{name} must lie in [0,1]")
+    replay_sigma = getattr(config, "replay_start_sigma", 0.2)
+    if isinstance(replay_sigma, bool) or not isinstance(replay_sigma, (int, float)) or not 0 < replay_sigma < 1:
+        raise ValueError("replay_start_sigma must lie in (0,1) for paired history reconstruction")
     if not (0 <= config.recent_sigma_max <= config.memory_sigma_max < 1
             and 0 <= config.inference_memory_sigma < 1):
         raise ValueError("invalid memory/recent/inference sigma limits")
