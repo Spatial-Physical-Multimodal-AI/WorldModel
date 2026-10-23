@@ -571,6 +571,30 @@ class CameraMemoryLMDBDataset(Dataset):
             raise
         self.sequence_lengths = np.asarray(self.sequence_lengths, dtype=np.int64)
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        environments = state.pop("envs") if self._sharded else [state.pop("env")]
+        state["_worker_lmdb_paths"] = [env.path() for env in environments]
+        return state
+
+    def __setstate__(self, state):
+        state = state.copy()
+        paths = state.pop("_worker_lmdb_paths")
+        self.__dict__.update(state)
+        environments = []
+        try:
+            for path in paths:
+                environments.append(lmdb.open(path, readonly=True, lock=False,
+                                               readahead=True, meminit=False))
+        except (OSError, lmdb.Error):
+            for environment in environments:
+                environment.close()
+            raise
+        if self._sharded:
+            self.envs = environments
+        else:
+            self.env = environments[0]
+
     def _scan_metadata(self, validate_records=True):
         environments = self.envs if self._sharded else [self.env]
         for env in environments:

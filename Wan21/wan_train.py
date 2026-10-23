@@ -26,6 +26,10 @@ def main():
     parser.add_argument("--sp_size", type=int, default=1, help="Sequence parallel size (1=off)")
     parser.add_argument("--generator_ckpt", type=str, help="Override generator initialization checkpoint")
     parser.add_argument("--max_steps", type=int, help="Stage 2 optimizer-step limit; 0 runs indefinitely")
+    parser.add_argument("--resume_from",
+                        default="none",
+                        help="Stage 2 explicit experiment/checkpoint directory or model.pt; "
+                             "default none starts fresh, resumed checkpoints stay in the original experiment")
 
     args = parser.parse_args()
 
@@ -48,6 +52,10 @@ def main():
         if args.max_steps < 0 or config.trainer != "camera_memory_diffusion":
             parser.error("--max_steps must be nonnegative and is supported by Stage 2 memory training")
         config.max_steps = args.max_steps
+    if config.trainer == "camera_memory_diffusion":
+        config.resume_from = args.resume_from
+    elif args.resume_from != "none":
+        parser.error("--resume_from is supported only by Stage 2 memory training")
 
     total_gpus = int(os.environ.get("WORLD_SIZE", 1))
     dp = total_gpus // config.sp_size

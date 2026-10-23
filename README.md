@@ -348,7 +348,50 @@ effective_batch = batch_size × 数据并行卡数 × grad_accum_steps = 1 × 8 
 
 入口核对它与 `total_batch_size` 一致，不再把名义 batch size 当成实际批量。少卡运行时应同步修改配置；例如单卡、每卡 1、累积 16 才对应总批量 16。Stage 2 当前支持数据并行，`sp_size=1`。
 
-训练脚本支持 `CONFIG_PATH`、`STAGE1_CKPT`、`CHECKPOINT_DIR`、`LOG_DIR`、`NUM_GPUS_PER_NODE` 及多节点相关环境变量，额外命令行参数会传给训练入口。初始化权重默认遵循配置中的 `generator_ckpt`，只有显式设置 `STAGE1_CKPT` 时才覆盖，不能暗中忽略自定义配置。默认日志离线存于 `logs/stage2/`；检查点存于 `checkpoints/stage2/checkpoint_model_<step>/model.pt`。保存内容是生成器及配置/步数，不是包含优化器状态的完整断点续训快照。
+训练脚本支持 `CONFIG_PATH`、`STAGE1_CKPT`、`CHECKPOINT_DIR`、`LOG_DIR`、`NUM_GPUS_PER_NODE`、`RESUME_FROM` 及多节点相关环境变量，额外命令行参数会传给训练入口。新训练的初始化权重默认遵循配置中的 `generator_ckpt`，只有显式设置 `STAGE1_CKPT` 时才覆盖。默认日志离线存于 `logs/stage2/`。
+
+### Stage 2 完整断点续训
+
+默认每 **200 个 optimizer step**（配置 `log_iters: 200`）保存一次完整断点；梯度累积已经计入一步。每个 `checkpoint_model_<step>/` 目录包含：
+
+- `model.pt`：完整生成器、步数和配置，若 EMA 已启用也包含完整 EMA 权重，保持推理加载接口兼容。
+- `rank_00000.pt` 等：各 rank 的 AdamW 状态（包括一、二阶矩和优化器计数）、Python／NumPy／Torch CPU／本卡 CUDA RNG、下一 microbatch 位置，以及该 rank 的 EMA 状态。
+- `training_state.json`：全部文件的大小与 SHA256、完成标记、代码／数据／配置／运行环境合同。
+
+当前使用 BF16，没有 GradScaler；学习率恒定，没有独立 LR scheduler。优化器保存的是实际参数组与当前学习率，不通过重新初始化动量伪装续训。
+
+所有文件先写入独立 `.checkpoint-*.incomplete/`，各 rank 完成写入、同步和校验后才原子发布整个目录。半写入目录不会成为恢复候选；不覆盖之前的完整断点。`model.pt` 可以单独用于推理，**恢复训练必须保留整个目录及全部 rank 文件**。完整状态约为纯模型权重的三倍（EMA 激活后更大），当前不自动删除旧断点，请留足磁盘。
+
+```bash
+# 默认：从 Stage 1 权重开始新的 Stage 2 实验，不搜索旧断点
+bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh
+
+# 明确从以前的实验目录恢复，新 checkpoint 仍保存到 previous_run 下
+RESUME_FROM=checkpoints/stage2/previous_run \
+  bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh
+
+# 新实验也可自行指定新的输出目录，不删除旧结果
+RESUME_FROM=none CHECKPOINT_DIR=checkpoints/stage2/new_experiment \
+  bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh
+```
+
+`RESUME_FROM` 默认 `none`，未指定输出目录时新建带时间戳和进程号的实验目录。显式传入实验目录，只在该目录内选择步数最大的完整断点；也可指定某个完整 checkpoint 目录或其中的 `model.pt`。恢复时输出目录自动固定为该 checkpoint 所属实验目录，不需要再设置 `CHECKPOINT_DIR`；例如从 `previous_run/checkpoint_model_000200` 恢复后，下一次完整保存是 `previous_run/checkpoint_model_000400`。日志可以使用新的目录。不再支持 `auto`，也不会跨实验查找。
+
+查找实验目录时会告警并跳过缺文件、大小不符或完成标记无效的候选。手动指定的路径不存在、没有合法保存点，或者选中的断点校验和／合同不匹配，都会明确报错，不会把恢复请求伪装成新训练。旧版本仅保存权重的文件不能恢复优化器与数据位置，只能作为新的初始化权重。优先指定实验目录以选择最新保存点；若人为指定更早的断点，后续保存遇到已有同名 checkpoint 会报错而不是覆盖。
+
+新训练保留原来的采样顺序、worker 随机窗口、预取和课程取值时机，不改成按样本重新设种子或提前预测 optimizer step。保存时记录采样器 RNG、已提交游标、尚未训练的预取索引及各 worker 的 RNG；恢复先重建该队列，再继续原随机流。保存本身也会还原主进程 RNG，不改变后续训练随机数。梯度累积、损失、回放、记忆选择及优化器设置不变。
+
+为了保持旧命令的新训练行为，**不额外强制确定性算法，不关闭原有 TF32，也不强制 cuBLAS workspace 配置**。完整状态恢复要求相同硬件、驱动、软件、rank 数／分片布局、配置与不变数据；默认 GPU 算子自身仍可能不确定，因此不能无条件保证逐位相同，更不能保证跨机器／跨版本完全一致。旧版本运行的随机序列也不能靠新代码追溯恢复。
+
+已验证 CPU 下新旧加载流程的批次、损失、权重、优化器和 RNG 一致，覆盖多 worker、预取、课程切换、跨 epoch 及真实 SIGTERM／SIGKILL 后恢复。实际双卡 Stage 2 Trainer、PRoPE、FlexAttention、配对回放和 pinned-memory 数据加载的小模型恢复对照也已通过。
+
+另已用完整 1.3B Stage 1 生成器权重补测双卡恢复：连续训练 4 步，与训练 2 步、保存、退出进程、重新加载后再训练 2 步对照；完整权重、各 rank 的 AdamW、启用的 EMA、RNG、数据状态及后续损失逐位一致。该测试将 EMA 提前到第 1 步启用，仅修改测试配置，不改变正式训练的 EMA 设置。测试使用 `4×4` latent 空间、合成数据和简化文本编码器，覆盖 pinned-memory 数据加载及 32／64／124 课程切换；不是完整生产分辨率八卡长跑或长视频质量验收，也不能推广为所有 GPU 算子的无条件数值保证。
+
+为了不重新读取整个 LMDB，恢复核验数据路径、大小、修改时间、LMDB 事务号、首尾块摘要及长度／时基索引；**这不是对 236 GiB 全部 payload 的重算哈希**，数据保持不变仍是必要前提。保存的 checkpoint 文件自身会完整计算并核对 SHA256。
+
+突然在 step 612 被终止，只能恢复最后完整的 step 600 并重做 601 起的步骤；若在写 600 时被杀，则回到 400。保存间隔 200 不代表能够恢复尚未落盘的瞬间。当前没有在任意 SIGTERM 处理器中强行执行 FSDP 集合保存，避免部分 rank 已退出时死锁。`max_steps` 仍默认 0（不限步数）；恢复时使用累计步数，不重置课程或回放进度。
+
+本机外部看门狗位于 `../WatchingDog/wait_stage2_training.sh`，顶部 `resume_dir=""` 默认新训练；仅填写旧实验目录时才尝试恢复。未填写时直接新建实验；路径不存在或没有合法完整保存点时，告警后新建实验，不搜索其他实验。已选中断点的校验和／合同错误仍会终止训练，不能静默丢弃状态。每分钟等八卡空闲、激活 `mai`、信号审计及只启动一次的策略不变；具体命令见 [启动指南](docs/stage2_launch_guide.md#看门狗启动)。
 
 ## 推理与日志
 
@@ -471,7 +514,7 @@ CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 \
 - 回放的三个记忆窗口复用一次历史 bank 构造；不用的回放/冷启动张量不搬到 GPU。该优化降低数据准备与传输开销，不改变回放需要额外生成器前向的事实。
 - 单独使用空闲 GPU、真实 Stage 1 生成器和低分辨率 latent 完成两次梯度累积，覆盖 BF16 PRoPE、FP32 相机归一化、冷启动与两块回放反向；SGD 测试更新可测，allocator 峰值约 16.72 GiB。文本条件为测试张量，未重复加载大文本编码器；这不是完整分辨率/AdamW 的显存上限，也不是画质实验。
 
-那次检查的 61 项 CPU 回归和当时 24 条真实 Stage 2 测试记录的完整 CPU 内容校验通过；没有重新编码数据、修改 Stage 1 权重或启动八卡长训练。临时 GPU 检查脚本和专用编译缓存已清理，正式回归测试保留。仍需注意：默认回放是两块截断回放，不是完整 30 秒自由 rollout；保存的生成器检查点不包含优化器状态，不能当作无损断点续训快照。正式训练应使用明确的步数预算和独立输出目录，不能以代码连通性验证替代长期质量实验。
+那次检查的 61 项 CPU 回归和当时 24 条真实 Stage 2 测试记录的完整 CPU 内容校验通过；没有重新编码数据、修改 Stage 1 权重或启动八卡长训练。临时 GPU 检查脚本和专用编译缓存已清理，正式回归测试保留。默认回放是两块截断回放，不是完整 30 秒自由 rollout。那时生成的旧 checkpoint 仅含权重；当前完整续训格式另见上文，不能将旧文件补造成完整状态。正式训练应使用明确的步数预算和独立输出目录，不能以代码连通性验证替代长期质量实验。
 
 一次同机单 CPU 线程局部计时中，在同一条真实轨迹的帧号 236（从 0 计）查询、20 帧召回预算下，CCM 检索中位数约 0.53 ms，本项目原有 20,000 点 FOV 实现约 645 ms；在线入库另约 2 ms。该结果只比较本地检索实现，不代表 WorldPlay 官方系统性能或整模型生成加速。
 

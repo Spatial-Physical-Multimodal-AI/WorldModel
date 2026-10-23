@@ -241,9 +241,64 @@ bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh \
 - 训练进程先打印 `[Data]` 模式说明；默认显示 `payload checks skipped`，加载长度／时间索引并检查课程覆盖后才初始化 GPU 和模型，不再重复扫描已验收的 latent、相机和文本记录。
 - `STAGE1_CKPT` 指定生成器初始化权重，不需要重新执行 Stage 1 训练。
 - WandB 默认离线记录；训练日志目录由 `LOG_DIR` 指定。
-- 生成器检查点保存在 `CHECKPOINT_DIR` 下的 `checkpoint_model_<step>/model.pt`。
+- 默认每 200 个 optimizer step 保存完整断点到 `CHECKPOINT_DIR/checkpoint_model_<step>/`；其中 `model.pt` 可直接用于推理，续训还需全部 rank 状态文件与 `training_state.json`。
 
 想先检查 GPU 训练能否启动，可以将 `--max_steps 12000` 改为 `--max_steps 20 --no_save` 试跑。确认启动正常后，再生成一个新的 `RUN_ID`，从 Stage 1 权重正式启动训练。短试跑只用于检查启动流程，不代表已经验证后期课程和回放阶段。
+
+### 中断后的恢复
+
+训练默认 `RESUME_FROM=none`，**执行旧命令仍从 Stage 1 权重开始新的 Stage 2 训练，不自动寻找旧实验**。不设置 `CHECKPOINT_DIR` 时会新建带时间戳和进程号的目录；自己指定输出目录时也请使用新目录，避免与旧 checkpoint 重名。
+
+需要断点续训时，在**训练脚本**前指定上一次实验目录；这不是预处理脚本 `run_stage2_preprocessing.sh` 的参数，现有数据不需要重新预处理：
+
+```bash
+RUN_ID=$(date +%Y%m%d_%H%M%S)
+mkdir -p "logs/stage2/$RUN_ID"
+set -o pipefail
+MASTER_ADDR=127.0.0.1 \
+RESUME_FROM=/mnt/3fs/hy/home-hongyuanzhu/mingyu/MAI-WM/checkpoints/stage2/20261023_032903_auto \
+LOG_DIR="logs/stage2/$RUN_ID" \
+bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh \
+  2>&1 | tee "logs/stage2/$RUN_ID/console.log"
+```
+
+入口只在指定实验目录内选择最新完整断点。**新 checkpoint 自动继续保存在该实验目录，不需要另外设置 `CHECKPOINT_DIR`**；日志仍可分开保存。比如从 `20261023_032903_auto/checkpoint_model_000200` 恢复，下次保存就是 `20261023_032903_auto/checkpoint_model_000400`。
+
+恢复成功会打印完整断点路径、`Future checkpoints remain in` 和 `AdamW, RNG, EMA and data position restored`，随后从保存步数加一开始。`STAGE1_CKPT` 只用于新训练初始化，不能代替 `RESUME_FROM`；换实验用默认参数或显式 `RESUME_FROM=none`。也支持直接指定完整 checkpoint 目录或其中的 `model.pt`，但不再支持 `auto`。
+
+完整保存包含 AdamW 一／二阶矩、优化器计数、各 rank 的 RNG、数据游标及 EMA（如果已启用）。采用先临时写入再原子发布，损坏／不完整断点不能冒充成功。SIGTERM/SIGKILL 时未保存的步骤会重做，不保证在任意指令位置即时保存。旧权重文件缺少动量与 RNG，无法补造成完整断点。
+
+默认新训练保留原来的 TF32、算子策略、数据采样、worker 随机数、预取与课程时机，不额外强制确定性设置。通过记录采样器和 worker RNG、已提交位置及待消费队列恢复原流程，而不是改变每个样本的种子规则。已通过新旧加载流程对照和小模型双卡实际 Trainer 的连续／恢复对照，但默认 GPU 算子本身可能不确定，**不能无条件承诺所有生产运行逐位一致**。不能更改卡数、梯度累积、数据或代码后仍声称等价。
+
+完整 1.3B 生成器的额外双卡对照也已通过：连续 4 步，与 2 步后保存、独立进程恢复再跑 2 步的权重、AdamW、EMA、RNG、数据状态及后续损失逐位一致。验证使用 `4×4` latent 空间、合成数据和简化文本编码器，并仅在测试配置中提前启用 EMA；没有修改正式训练的配置。这补充了完整参数规模的恢复验证，不能代替完整生产分辨率、八卡长跑或生成画质验证。
+
+手动恢复时，指定路径不存在或没有合法完整保存点会立即报错。实验目录内无效完成标记或缺文件的候选会告警跳过；选中后仍需严格核对代码哈希、软件／驱动、配置、文件身份及所有 checkpoint 文件 SHA256，不匹配不会静默转为新训练。指定实验目录优于指定较早的单个 checkpoint；续训绝不覆盖已经存在的同名保存点。
+
+数据身份检查包含文件大小／修改时间、首尾块摘要、LMDB 事务号和长度／时基索引；不把它当成全库内容哈希，也不依赖它检测刻意保留元数据的任意篡改。需要验证数据内容时仍使用独立 CPU 校验。
+
+### 看门狗启动
+
+本机新版看门狗及退出审计程序放在项目旁的 `../WatchingDog/`，不嵌入训练模型。编辑 `../WatchingDog/wait_stage2_training.sh` 顶部这一行即可选择是否续训：
+
+```bash
+# 默认从头开始
+resume_dir=""
+
+# 需要续训时，将上面那一行改成旧实验目录，例如：
+# resume_dir="/mnt/3fs/hy/home-hongyuanzhu/mingyu/MAI-WM/checkpoints/stage2/20261023_032903_auto"
+```
+
+在 tmux 终端内执行：
+
+```bash
+bash /mnt/3fs/hy/home-hongyuanzhu/mingyu/WatchingDog/wait_stage2_training.sh
+```
+
+也可不编辑文件，而是在命令前设置 `RESUME_FROM=/绝对路径/旧实验目录`；环境变量优先于脚本内的 `resume_dir`，`RESUME_FROM=none` 强制新实验。注意清理终端里以前 `export` 的 `RESUME_FROM`，以免覆盖脚本选择。
+
+看门狗不再搜索所有实验。未指定目录时直接新训练；指定目录不存在或其中没有合法完整保存点时，打印告警并新建实验。有合法保存点时仅恢复该实验，并把新 checkpoint 继续写回该实验目录。已选中断点若随后发现 SHA256 或运行合同不匹配，训练会明确失败，不会丢弃状态悄悄重新开始。正式恢复需要整个 checkpoint 目录，不能仅拷贝 `model.pt`。
+
+每 **60 秒**检查八张卡，仍要求没有 GPU 计算进程、每卡显存占用低于 1024 MiB、利用率不高于 5%，启动前再次确认；会显式激活 `mai`。退出信号审计和只启动一次的策略不变，不杀其他任务，不在训练失败后自动循环重启。旧会话目录下的看门狗入口保留转发到新版的兼容脚本。
 
 ### 4.1 长程连续性修正后的对照
 

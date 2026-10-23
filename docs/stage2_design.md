@@ -151,9 +151,11 @@ loss         = mean(weight(t) × (predicted_flow - target_flow)²)
 
 默认一半的非冷启动目标从实际 horizon 最后四分之一采样，其余仍覆盖全部合法目标。完整 124 档的尾段目标起点为 96–120，包含最后一个可预测块；这是增加长历史训练暴露率，不是扩大注意力窗口。
 
-采样器将当前 horizon 随样本索引传入 worker，避免修改主进程 Dataset 后 worker 仍停留在初始阶段。多 worker 预取可能让边界附近的少量 batch 使用前一 horizon；它们仍是合法的历史窗口。
+可恢复加载器保留原来的 `HorizonSampler` 随机序列、worker 随机窗口、预取与课程取值时机：请求实际发出时读取主进程的 horizon，不提前推算未来 optimizer step，也不为每个样本另设种子。它记录采样器 RNG、epoch／索引位置、已提交 microbatch、待消费的预取队列及各逻辑 worker 的 RNG；恢复先重建待消费队列，再继续原随机流，不把已预取但未反向传播的批次当成训练进度。上下文选择和全时域／辅助池规则不变。
 
 训练默认两次真实梯度累积，8 卡×每卡 1×累积 2＝总 batch 16。累积中间步不做梯度同步，最后一步同步后裁剪并更新。
+
+完整训练断点仅在 optimizer step 边界发布，默认每 200 步保存生成器、AdamW、各 rank 的 RNG／数据游标与 EMA（如启用）。默认新训练；只有明确指定 `RESUME_FROM` 才恢复，后续 checkpoint 留在原实验目录。恢复沿用累计 step，因此课程、回放概率及 EMA 启用时机不重置。保留原有 TF32 与算子策略，不通过强制确定性设置改变新训练数值行为；完整状态恢复不能消除 GPU 算子自身的不确定性。细节及等价范围见 [启动指南](stage2_launch_guide.md#中断后的恢复)。
 
 实现：[dataset.py](../Wan21/wan_utils/dataset.py)、[camera_memory_diffusion.py](../Wan21/model/camera_memory_diffusion.py)、[Trainer](../Wan21/wan_trainer/camera_memory_diffusion.py)。
 

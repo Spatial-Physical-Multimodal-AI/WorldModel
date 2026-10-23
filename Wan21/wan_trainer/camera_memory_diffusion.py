@@ -1,6 +1,7 @@
 """Stage 2 trainer with strict Stage 1 initialization and real gradient accumulation."""
 
 from contextlib import nullcontext
+from datetime import timedelta
 import gc
 import os
 from pathlib import Path
@@ -14,11 +15,16 @@ import wandb
 from wan_utils.checkpoint import load_generator_checkpoint
 from wan_utils.dataset import CameraMemoryLMDBDataset
 from wan_utils.distributed import (
-    EMA_FSDP, fsdp_state_dict, fsdp_wrap, get_fsdp_process_group,
+    EMA_FSDP, fsdp_wrap, get_fsdp_process_group,
     get_sp_data_sampler, launch_distributed_job,
 )
 from wan_utils.misc import set_seed
-from wan_utils.stage2_data import HorizonSampler, report_coverage, validate_training_config
+from wan_utils.stage2_data import (
+    ResumableTrainingLoader, report_coverage, validate_training_config,
+)
+from wan_utils.training_resume import (
+    TrainingCheckpoints, build_contract, restore_rng,
+)
 
 
 class Trainer:
@@ -59,12 +65,21 @@ class Trainer:
         self.is_main_process = rank == 0
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.disable_wandb = config.disable_wandb
+        self.control_group = dist.new_group(backend="gloo", timeout=timedelta(hours=2))
+        self.output_path = config.logdir
+        self.checkpoints = TrainingCheckpoints(
+            self.output_path, self.device, build_contract(config, self.dataset, self.device),
+            self.control_group)
+        resume_weights = self.checkpoints.select(getattr(config, "resume_from", "none"))
+        self.output_path = str(self.checkpoints.output)
+        config.logdir = self.output_path
         set_seed(config.seed)
         from model.camera_memory_diffusion import CameraMemoryDiffusion
         self.model = CameraMemoryDiffusion(config, device=self.device)
-        load_generator_checkpoint(self.model.generator, config.generator_ckpt)
+        load_generator_checkpoint(self.model.generator, resume_weights or config.generator_ckpt)
         if self.is_main_process:
-            print(f"Strictly loaded Stage 1 generator: {config.generator_ckpt}", flush=True)
+            label = "resume generator" if resume_weights else "Stage 1 generator"
+            print(f"Strictly loaded {label}: {resume_weights or config.generator_ckpt}", flush=True)
         group = get_fsdp_process_group()
         self.model.generator = fsdp_wrap(
             self.model.generator, sharding_strategy=config.sharding_strategy,
@@ -82,34 +97,27 @@ class Trainer:
             lr=config.lr, betas=(config.beta1, config.beta2), weight_decay=config.weight_decay)
         self.generator_ema = None
         self.max_grad_norm = getattr(config, "max_grad_norm", 1.0)
-        self.output_path = config.logdir
-        self.sampler = get_sp_data_sampler(self.dataset, shuffle=True, drop_last=False)
-        workers = int(getattr(config, "num_workers", 4))
-        worker_options = {"persistent_workers": True, "prefetch_factor": 2} if workers > 0 else {}
-        self.loader = torch.utils.data.DataLoader(
-            self.dataset, batch_size=config.batch_size,
-            sampler=HorizonSampler(
-                self.sampler, self.current_horizon, self.eligible_indices, config.seed,
-                auxiliary_indices=self.dataset.auxiliary_indices,
-                sequence_lengths=self.dataset.sequence_lengths, chunk_size=config.pred_latent_size),
-            num_workers=workers, pin_memory=True, drop_last=True, **worker_options)
-        if len(self.loader) == 0:
-            raise ValueError("not enough samples for one per-rank batch")
-        self.dataloader = self._batches()
+        base_sampler = get_sp_data_sampler(self.dataset, shuffle=True, drop_last=False)
+        self.sampler = ResumableTrainingLoader(
+            self.dataset, base_sampler, config, self.current_horizon, self.eligible_indices,
+            self.dataset.auxiliary_indices, self.dataset.sequence_lengths)
+        self.step, self.generator_ema, resume_rng = self.checkpoints.restore(
+            self.model.generator, self.generator_optimizer, self.sampler)
+        self.loader = self.sampler.loader
+        self.dataloader = self.sampler
         if self.is_main_process and not self.disable_wandb:
             wandb.init(config=OmegaConf.to_container(config, resolve=True), name=config.config_name,
                        project=config.wandb_project, dir=config.wandb_save_dir or None)
+        if resume_rng is not None:
+            restore_rng(resume_rng, self.device)
+            if self.is_main_process:
+                print(f"[Resume] AdamW, RNG, EMA and data position restored; next optimizer step={self.step + 1}",
+                      flush=True)
+        self.last_saved_step = self.step if resume_rng is not None else 0
 
     def current_horizon(self):
         stage = max(index for index, step in enumerate(self.horizon_steps) if step <= self.step)
         return int(self.horizon_frames[stage])
-
-    def _batches(self):
-        epoch = 0
-        while True:
-            self.sampler.set_epoch(epoch)
-            yield from self.loader
-            epoch += 1
 
     def _training_choices(self):
         start = self.config.replay_start_step
@@ -164,6 +172,7 @@ class Trainer:
                 if not finite.item():
                     raise FloatingPointError("non-finite Stage 2 training loss")
                 (loss / self.accumulation).backward()
+            self.sampler.commit_batch()
             loss_sum += loss.detach() / self.accumulation
             sigma_sum += metrics["memory_sigma"] / self.accumulation
             target_frame = (loss.new_tensor(bootstrap_prefix) if bootstrap_prefix is not None
@@ -212,16 +221,9 @@ class Trainer:
         return metrics
 
     def save(self):
-        state = {"generator": fsdp_state_dict(self.model.generator), "step": self.step,
-                 "config": OmegaConf.to_container(self.config, resolve=True)}
-        if self.generator_ema is not None:
-            state["generator_ema"] = self.generator_ema.full_state_dict(self.model.generator)
-        if self.is_main_process:
-            folder = Path(self.output_path) / f"checkpoint_model_{self.step:06d}"
-            folder.mkdir(parents=True, exist_ok=True)
-            temporary = folder / "model.pt.tmp"
-            torch.save(state, temporary)
-            os.replace(temporary, folder / "model.pt")
+        self.checkpoints.save(self.model.generator, self.generator_optimizer, self.sampler,
+                              self.step, self.config, self.generator_ema)
+        self.last_saved_step = self.step
 
     def train(self):
         max_steps = int(getattr(self.config, "max_steps", 0))
@@ -229,15 +231,19 @@ class Trainer:
             while max_steps == 0 or self.step < max_steps:
                 started = time.monotonic()
                 self.train_one_step()
-                if not self.config.no_save and self.step % self.config.log_iters == 0:
-                    self.save()
                 if self.step % self.config.gc_interval == 0:
                     gc.collect()
                 if self.is_main_process and not self.disable_wandb:
                     wandb.log({"per iteration time": time.monotonic() - started}, step=self.step)
-            if not self.config.no_save and self.step % self.config.log_iters:
+                if not self.config.no_save and self.step % self.config.log_iters == 0:
+                    self.save()
+            if not self.config.no_save and self.step > self.last_saved_step:
                 self.save()
         finally:
+            self.dataloader = None
+            self.loader = None
+            self.sampler.close()
             self.dataset.close()
+            self.checkpoints.close()
             if dist.is_initialized():
                 dist.destroy_process_group()

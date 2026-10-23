@@ -1,8 +1,12 @@
 """Shared temporal contract and length-aware sampling for Stage 2."""
 
 import argparse
+from collections import deque
+import copy
 import json
 import math
+import multiprocessing
+import queue
 
 import numpy as np
 import torch
@@ -167,24 +171,251 @@ class HorizonSampler(torch.utils.data.Sampler):
             + getattr(self.sampler, "rank", 0))
         for index in self.sampler:
             horizon = self.horizon()
-            eligible = self.eligible_indices[horizon]
-            eligible_set = self.eligible_sets[horizon]
-            auxiliary = (self.auxiliary_indices is not None
-                         and len(self.auxiliary_indices[horizon]) > 0 and self.draws % 2 == 1)
+            sample = self.select(index, horizon, self.draws, generator)
             self.draws += 1
-            if auxiliary:
-                eligible = self.auxiliary_indices[horizon]
-                eligible_set = self.auxiliary_sets[horizon]
-            if index not in eligible_set:
-                index = int(eligible[torch.randint(len(eligible), (), generator=generator).item()])
-            if auxiliary:
-                effective = min(horizon, int(self.sequence_lengths[index]) // self.chunk_size * self.chunk_size)
-                yield index, horizon, effective
-            else:
-                yield index, horizon
+            yield sample
+
+    def select(self, index, horizon, draw, generator):
+        eligible = self.eligible_indices[horizon]
+        eligible_set = self.eligible_sets[horizon]
+        auxiliary = (self.auxiliary_indices is not None
+                     and len(self.auxiliary_indices[horizon]) > 0 and draw % 2 == 1)
+        if auxiliary:
+            eligible = self.auxiliary_indices[horizon]
+            eligible_set = self.auxiliary_sets[horizon]
+        if index not in eligible_set:
+            index = int(eligible[torch.randint(len(eligible), (), generator=generator).item()])
+        if auxiliary:
+            effective = min(horizon, int(self.sequence_lengths[index]) // self.chunk_size * self.chunk_size)
+            return index, horizon, effective
+        return index, horizon
 
     def __len__(self):
         return len(self.sampler)
+
+
+class _RecordedTrainingDataset(torch.utils.data.Dataset):
+    def __init__(self, dataset, initial_states):
+        self.dataset = dataset
+        self.initial_states = initial_states
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, request):
+        from wan_utils.training_resume import restore_rng
+
+        key, batch, slot, rng = request
+        if rng is not None:
+            restore_rng(rng, torch.device("cpu"))
+        return self.dataset[key], batch, slot
+
+
+def _record_worker_initial_rng(worker):
+    from wan_utils.training_resume import capture_rng
+
+    dataset = torch.utils.data.get_worker_info().dataset
+    dataset.initial_states.put((worker, capture_rng(torch.device("cpu"))))
+
+
+def _record_training_batch(samples):
+    from wan_utils.training_resume import capture_rng
+
+    batch_ids = {sample[1] for sample in samples}
+    slots = {sample[2] for sample in samples}
+    if len(batch_ids) != 1 or len(slots) != 1:
+        raise ValueError("training batch mixed incompatible data requests")
+    return (torch.utils.data.default_collate([sample[0] for sample in samples]),
+            samples[0][1], samples[0][2], capture_rng(torch.device("cpu")))
+
+
+class _RecordedBatchPlan(torch.utils.data.Sampler):
+    """Journal the original sampler's issued requests, including the prefetch queue."""
+
+    def __init__(self, sampling, batch_size, workers):
+        self.sampling = sampling
+        self.batch_size = batch_size
+        self.workers = workers
+        self.epoch = 0
+        self.position = 0
+        self.issued_in_epoch = 0
+        self.issued = 0
+        self.pending = deque()
+        self.worker_states = {}
+        self.generator = None
+
+    def __len__(self):
+        return len(self.sampling) // self.batch_size
+
+    def __iter__(self):
+        self.sampling.sampler.set_epoch(self.epoch)
+        indices = list(self.sampling.sampler)
+        if self.generator is None:
+            self.generator = torch.Generator().manual_seed(
+                self.sampling.seed + self.epoch * self.sampling.sampler.num_replicas
+                + self.sampling.sampler.rank)
+        restored_slots = set()
+
+        def requests(batch):
+            number, slot, keys = batch
+            state = None
+            if self.workers and slot not in restored_slots:
+                state = self.worker_states.get(slot)
+                restored_slots.add(slot)
+            return [(key, number, slot, state if index == 0 else None)
+                    for index, key in enumerate(keys)]
+
+        for batch in list(self.pending):
+            yield requests(batch)
+        while self.position < len(indices):
+            keys = []
+            for _ in range(min(self.batch_size, len(indices) - self.position)):
+                key = self.sampling.select(indices[self.position], self.sampling.horizon(),
+                                           self.sampling.draws, self.generator)
+                self.sampling.draws += 1
+                self.position += 1
+                keys.append(key)
+            if len(keys) != self.batch_size:
+                break
+            batch = (self.issued, self.issued_in_epoch % max(self.workers, 1), keys)
+            self.issued += 1
+            self.issued_in_epoch += 1
+            self.pending.append(batch)
+            yield requests(batch)
+
+    def advance_epoch(self):
+        if self.pending:
+            raise RuntimeError("cannot advance epoch with unconsumed training batches")
+        self.epoch += 1
+        self.position = 0
+        self.issued_in_epoch = 0
+        self.generator = None
+
+
+class ResumableTrainingLoader:
+    """Keep legacy sampling/RNG behavior while saving the exact consumed/prefetched state."""
+
+    def __init__(self, dataset, sampler, config, horizon, eligible_indices, auxiliary_indices,
+                 sequence_lengths, *, pin_memory=True):
+        sampling = HorizonSampler(sampler, horizon, eligible_indices, config.seed,
+                                  auxiliary_indices, sequence_lengths, config.pred_latent_size)
+        self.workers = int(config.num_workers)
+        self.accumulation = int(config.grad_accum_steps)
+        self.plan = _RecordedBatchPlan(sampling, int(config.batch_size), self.workers)
+        if len(self.plan) == 0:
+            raise ValueError("not enough samples for one per-rank batch")
+        self.initial_states = multiprocessing.get_context().Queue() if self.workers else None
+        options = {"persistent_workers": True, "prefetch_factor": 2} if self.workers else {}
+        self.loader = torch.utils.data.DataLoader(
+            _RecordedTrainingDataset(dataset, self.initial_states), batch_sampler=self.plan,
+            num_workers=self.workers, pin_memory=pin_memory, collate_fn=_record_training_batch,
+            worker_init_fn=_record_worker_initial_rng if self.workers else None, **options)
+        self.next_batch = 0
+        self.iterator = None
+        self.inflight = None
+        self.epoch_rng = None
+        self.resume_iterator = False
+        self.workers_initialized = False
+
+    def __iter__(self):
+        return self
+
+    def _start_iterator(self):
+        from wan_utils.training_resume import capture_rng, restore_rng
+
+        state = capture_rng(torch.device("cpu"))
+        if self.resume_iterator:
+            restore_rng(self.epoch_rng, torch.device("cpu"))
+            try:
+                self.iterator = iter(self.loader)
+            finally:
+                restore_rng(state, torch.device("cpu"))
+            self.resume_iterator = False
+        else:
+            self.epoch_rng = state
+            self.iterator = iter(self.loader)
+        if self.workers and not self.workers_initialized:
+            try:
+                for _ in range(self.workers):
+                    slot, initial = self.initial_states.get(timeout=60)
+                    self.plan.worker_states.setdefault(slot, initial)
+            except queue.Empty as exc:
+                raise RuntimeError("data workers failed to report their initial RNG states") from exc
+            self.workers_initialized = True
+
+    def __next__(self):
+        if self.inflight is not None:
+            raise RuntimeError("commit the consumed training batch before requesting another")
+        if self.iterator is None:
+            self._start_iterator()
+        try:
+            batch, number, slot, state = next(self.iterator)
+        except StopIteration:
+            self.plan.advance_epoch()
+            self._start_iterator()
+            batch, number, slot, state = next(self.iterator)
+        if number != self.next_batch:
+            raise RuntimeError("training loader returned an out-of-order batch")
+        self.inflight = number, slot, state
+        return batch
+
+    def commit_batch(self):
+        if self.inflight is None or not self.plan.pending:
+            raise RuntimeError("no consumed batch to commit")
+        number, slot, state = self.inflight
+        recorded = self.plan.pending.popleft()
+        if recorded[:2] != (number, slot):
+            raise RuntimeError("prefetch journal disagrees with consumed training batch")
+        if self.workers:
+            self.plan.worker_states[slot] = state
+        self.next_batch += 1
+        self.inflight = None
+
+    def _layout(self):
+        sampler = self.plan.sampling.sampler
+        return {"rank": sampler.rank, "replicas": sampler.num_replicas, "workers": self.workers,
+                "batch_size": self.plan.batch_size, "batches_per_epoch": len(self.plan),
+                "accumulation": self.accumulation}
+
+    def state_dict(self):
+        if self.inflight is not None or self.epoch_rng is None:
+            raise ValueError("cannot checkpoint an uncommitted or uninitialized data loader")
+        return copy.deepcopy({
+            "version": 2, "layout": self._layout(), "next_batch": self.next_batch,
+            "epoch": self.plan.epoch, "position": self.plan.position,
+            "issued_in_epoch": self.plan.issued_in_epoch, "issued": self.plan.issued,
+            "pending": list(self.plan.pending), "draws": self.plan.sampling.draws,
+            "sampler_rng": self.plan.generator.get_state(), "epoch_rng": self.epoch_rng,
+            "worker_states": self.plan.worker_states,
+        })
+
+    def load_state_dict(self, state, step):
+        if (state.get("version") != 2 or state.get("layout") != self._layout()
+                or state.get("next_batch") != step * self.accumulation
+                or state.get("issued", -1) < state["next_batch"]
+                or [batch[0] for batch in state["pending"]]
+                != list(range(state["next_batch"], state["issued"]))
+                or not 0 <= state["position"] <= len(self.plan.sampling.sampler)
+                or set(state["worker_states"]) != set(range(self.workers))):
+            raise ValueError("training data cursor/layout does not match the saved optimizer step")
+        self.next_batch = state["next_batch"]
+        self.plan.epoch = state["epoch"]
+        self.plan.position = state["position"]
+        self.plan.issued_in_epoch = state["issued_in_epoch"]
+        self.plan.issued = state["issued"]
+        self.plan.pending = deque(state["pending"])
+        self.plan.sampling.draws = state["draws"]
+        self.plan.generator = torch.Generator().set_state(state["sampler_rng"])
+        self.plan.worker_states = copy.deepcopy(state["worker_states"])
+        self.epoch_rng = state["epoch_rng"]
+        self.resume_iterator = True
+
+    def close(self):
+        self.iterator = None
+        self.loader = None
+        if self.initial_states is not None:
+            self.initial_states.close()
+            self.initial_states = None
 
 
 def report_coverage(dataset, config, eligible):
