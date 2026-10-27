@@ -278,14 +278,11 @@ bash Wan21/scripts/training/run_stage2_causal_camera_memory.sh \
 
 ### 看门狗启动
 
-本机新版看门狗及退出审计程序放在项目旁的 `../WatchingDog/`，不嵌入训练模型。编辑 `../WatchingDog/wait_stage2_training.sh` 顶部这一行即可选择是否续训：
+本机新版看门狗及退出审计程序放在项目旁的 `../WatchingDog/`，不嵌入训练模型。`../WatchingDog/wait_stage2_training.sh` 当前已配置为强制从本次实验的 9000 步恢复：
 
 ```bash
-# 默认从头开始
-resume_dir=""
-
-# 需要续训时，将上面那一行改成旧实验目录，例如：
-# resume_dir="/mnt/3fs/hy/home-hongyuanzhu/mingyu/MAI-WM/checkpoints/stage2/20261023_032903_auto"
+resume_dir="/mnt/3fs/hy/home-hongyuanzhu/mingyu/MAI-WM/checkpoints/stage2/20261023_084145_auto/checkpoint_model_009000"
+require_resume=1
 ```
 
 在 tmux 终端内执行：
@@ -294,9 +291,11 @@ resume_dir=""
 bash /mnt/3fs/hy/home-hongyuanzhu/mingyu/WatchingDog/wait_stage2_training.sh
 ```
 
-也可不编辑文件，而是在命令前设置 `RESUME_FROM=/绝对路径/旧实验目录`；环境变量优先于脚本内的 `resume_dir`，`RESUME_FROM=none` 强制新实验。注意清理终端里以前 `export` 的 `RESUME_FROM`，以免覆盖脚本选择。
+恢复后第一条训练日志是 `step=9001`，W&B 的显式训练 step 同样从 9001 继续；每 200 步保存一次，因此下一次保存为原实验下的 `checkpoint_model_009200`，随后 9400、9600 等。日志新建时间戳目录，旧日志不覆盖。旧日志虽然到过 9132 步，但最后完整状态为 9000，因此未保存的 9001～9132 会重新训练。
 
-看门狗不再搜索所有实验。未指定目录时直接新训练；指定目录不存在或其中没有合法完整保存点时，打印告警并新建实验。有合法保存点时仅恢复该实验，并把新 checkpoint 继续写回该实验目录。已选中断点若随后发现 SHA256 或运行合同不匹配，训练会明确失败，不会丢弃状态悄悄重新开始。正式恢复需要整个 checkpoint 目录，不能仅拷贝 `model.pt`。
+`require_resume=1` 在开始等待及真正启动前检查指定保存点；路径为空、不存在、完成标记无效，或者显式 `RESUME_FROM=none` 都会报错，绝不退回 step 0。恢复时仍会核验完整文件 SHA256 和运行合同，不匹配也会失败。若手动选择旧保存点，后续保存遇到同名目录会拒绝覆盖。
+
+`RESUME_FROM=/绝对路径/旧实验目录或checkpoint` 环境变量优先于脚本内的 `resume_dir`。想有意新训练，需要把 `require_resume` 改为 `0`，并清空 `resume_dir`（或设置 `RESUME_FROM=none`）；只有这个可选模式才允许无效选择告警后新建实验。直接运行项目训练脚本仍默认从头开始，不受看门狗当前配置影响。正式恢复需要整个 checkpoint 目录，不能仅拷贝 `model.pt`。
 
 每 **60 秒**检查八张卡，仍要求没有 GPU 计算进程、每卡显存占用低于 1024 MiB、利用率不高于 5%，启动前再次确认；会显式激活 `mai`。退出信号审计和只启动一次的策略不变，不杀其他任务，不在训练失败后自动循环重启。旧会话目录下的看门狗入口保留转发到新版的兼容脚本。
 
