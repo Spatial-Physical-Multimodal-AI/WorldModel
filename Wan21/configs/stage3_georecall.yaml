@@ -1,0 +1,63 @@
+pipeline_stage: 3
+trainer: geometry_recall
+generator_ckpt: checkpoints/stage2/short_causal_20261030_b32/checkpoint_model_005000/model.pt
+data_path: data/processed/stage2/combined/data
+data_prevalidated: true
+model_kwargs:
+  timestep_shift: 5.0
+  use_camera: true
+  packed_memory: false
+causal: true
+use_camera: true
+teacher_forcing: true
+num_frame_per_block: 4
+pred_latent_size: 4
+num_train_timestep: 1000
+timestep_shift: 5.0
+recent_frames: 4
+target_chunks: 4
+max_history_frames: 128
+depth_samples: 8
+source_chunk_size: 8
+memory_checkpointing: true
+image_or_video_shape: [1, 20, 16, 60, 104]
+horizon_frames: [32, 64, 124]
+horizon_steps: [0, 1000, 2500]
+horizon_tail_probability: 0.5
+revisit_probability: 0.5
+revisit_gap: 16
+revisit_position_threshold: 0.1
+revisit_angle_degrees: 15.0
+auxiliary_fraction: 0.25
+bootstrap_probability: 0.15
+history_sigma_max: 0.03
+memory_dropout: 0.1
+recall_weight: 0.1
+recall_edge_weight: 0.1
+video_fps: 16.0
+mixed_precision: true
+gradient_checkpointing: true
+sharding_strategy: hybrid_full
+batch_size: 1
+grad_accum_steps: 4
+total_batch_size: 32
+num_workers: 4
+seed: 0
+condition_dropout: 0.1
+negative_prompt: 'Overexposure, static image, blurry details, subtitles, low quality, compression artifacts, deformed geometry, duplicate objects, abrupt scene cuts, flickering.'
+lr: 5.0e-07
+memory_lr: 5.0e-05
+lr_warmup_steps: 200
+lr_decay_steps: 6000
+lr_min_ratio: 0.2
+beta1: 0.9
+beta2: 0.999
+weight_decay: 0.01
+max_grad_norm: 1.0
+ema_weight: 0.999
+ema_start_step: 200
+log_iters: 200
+max_steps: 6000
+gc_interval: 100
+sampling_steps: 30
+guidance_scale: 5.0

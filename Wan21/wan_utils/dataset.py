@@ -483,13 +483,16 @@ class CameraMemoryLMDBDataset(Dataset):
                  bank_capacity: int = 16, memory_ridge: float = 0.05,
                  include_replay: bool = False, replay_chunks: int = 1,
                  include_bootstrap: bool = False, horizon_tail_probability: float = 0.0,
-                 validate_on_init: bool = True):
+                 validate_on_init: bool = True, prediction_chunks: int = 1):
         if type(validate_on_init) is not bool:
             raise ValueError("validate_on_init must be a boolean")
         self.memory_frames = memory_frames
         self.temporal_context_size = temporal_context_size
         self.pred_latent_size = pred_latent_size
-        self.window_frames = memory_frames + pred_latent_size
+        if type(prediction_chunks) is not int or prediction_chunks < 1:
+            raise ValueError("prediction_chunks must be a positive integer")
+        self.prediction_chunks = prediction_chunks
+        self.window_frames = memory_frames + pred_latent_size * prediction_chunks
         self.fov_h_deg = fov_h_deg
         self.fov_v_deg = fov_v_deg
         self.select_prob = select_prob
@@ -682,7 +685,7 @@ class CameraMemoryLMDBDataset(Dataset):
         self.auxiliary_indices = {}
         for horizon in config.horizon_frames:
             mask = self.sequence_lengths >= max(minimum, horizon)
-            if horizon == max(config.horizon_frames):
+            if horizon == max(config.horizon_frames) or getattr(config, "timed_video_primary", False):
                 mask &= timed
             eligible[horizon] = np.flatnonzero(mask)
             self.auxiliary_indices[horizon] = np.flatnonzero((self.sequence_lengths >= minimum) & ~mask)
@@ -739,6 +742,7 @@ class CameraMemoryLMDBDataset(Dataset):
         viewmats, Ks = build_viewmats_and_Ks(intrinsics, poses, normalize=False)
         T = len(viewmats)
         W = self.window_frames
+        target_frames = self.pred_latent_size * getattr(self, "prediction_chunks", 1)
 
         horizon = T if horizon is None else horizon
         requested_horizon = horizon if requested_horizon is None else requested_horizon
@@ -748,13 +752,13 @@ class CameraMemoryLMDBDataset(Dataset):
             raise ValueError(f"trajectory {idx} has {T} latent frames, cannot satisfy horizon={horizon}")
         first_target = self.memory_frames + (
             self.replay_chunks if self.include_replay else 1) * self.pred_latent_size
-        minimum = first_target + self.pred_latent_size
+        minimum = first_target + target_frames
         if horizon < minimum:
             raise RuntimeError(
                 f"Sample {idx} has horizon {horizon} < required {minimum}; "
                 "filter short clips during preprocessing.")
 
-        last_target = (horizon // self.pred_latent_size - 1) * self.pred_latent_size
+        last_target = horizon // self.pred_latent_size * self.pred_latent_size - target_frames
         if self.horizon_tail_probability > 0 and random.random() < self.horizon_tail_probability:
             tail_start = ((3 * horizon // 4 + self.pred_latent_size - 1)
                           // self.pred_latent_size * self.pred_latent_size)
@@ -771,15 +775,20 @@ class CameraMemoryLMDBDataset(Dataset):
         else:
             sel = self._select_window(latents, viewmats, current_frame_idx)
             replay = None
+        if target_frames != self.pred_latent_size:
+            sel = np.concatenate((sel[:self.memory_frames],
+                                  np.arange(current_frame_idx, current_frame_idx + target_frames)))
 
         # memory_mask: True = memory/context frame, False = current chunk.
         memory_mask = np.ones(W, dtype=bool)
-        memory_mask[W - self.pred_latent_size:] = False
+        memory_mask[self.memory_frames:] = False
 
         sample = {
             "prompts": prompts,
             "clean_latent": torch.tensor(latents[sel], dtype=torch.float32),
-            "viewmats": torch.tensor(normalize_viewmats(viewmats[sel]), dtype=torch.float32),
+            "viewmats": torch.tensor(
+                viewmats[sel] if target_frames != self.pred_latent_size else normalize_viewmats(viewmats[sel]),
+                dtype=torch.float32),
             "Ks": torch.tensor(Ks[sel], dtype=torch.float32),
             "memory_mask": torch.tensor(memory_mask, dtype=torch.bool),
             "frame_indices": torch.tensor(sel, dtype=torch.long),
@@ -824,7 +833,8 @@ class CameraMemoryLMDBDataset(Dataset):
                 self.pred_latent_size, self.points_local, self.fov_h_deg, self.fov_v_deg)
         else:
             selected = list(range(current - self.memory_frames, current + self.pred_latent_size))
-        if (len(selected) != self.window_frames or len(set(selected)) != self.window_frames
+        single_window = self.memory_frames + self.pred_latent_size
+        if (len(selected) != single_window or len(set(selected)) != single_window
                 or selected[-self.pred_latent_size:] != list(range(current, current + self.pred_latent_size))
                 or any(index >= current for index in selected[:self.memory_frames])):
             raise RuntimeError("memory selection must contain historical context followed by exactly one target chunk")

@@ -128,7 +128,7 @@ def _layout(model, optimizer):
 
 def build_contract(config, dataset, device):
     settings = OmegaConf.to_container(config, resolve=True)
-    for key in ("logdir", "wandb_save_dir", "resume_from", "max_steps", "log_iters",
+    for key in ("logdir", "wandb_save_dir", "resume_from", "resume_code_migration", "max_steps", "log_iters",
                 "no_save", "no_visualize", "disable_wandb", "config_name"):
         settings.pop(key, None)
     settings = {key: value for key, value in settings.items() if not key.startswith("wandb_")}
@@ -247,6 +247,38 @@ def optional_checkpoint(specification):
         return None
 
 
+def validate_resume_code_migration(saved, current, checkpoint, migration_path):
+    """Accept an explicitly audited code-only change; never relax data/runtime/state checks."""
+    if not migration_path:
+        raise ValueError("resume contract mismatch: keep data, code, config, runtime and rank layout unchanged")
+    with Path(migration_path).open() as handle:
+        migration = json.load(handle)
+    checkpoint = Path(checkpoint).resolve()
+    if (not isinstance(migration, dict) or migration.get("version") != 1
+            or migration.get("checkpoint") != str(checkpoint)
+            or migration.get("checkpoint_marker_sha256") != file_digest(checkpoint / MARKER)["sha256"]
+            or not isinstance(migration.get("reason"), str) or not migration["reason"].strip()):
+        raise ValueError("invalid or wrong-checkpoint code migration record")
+    if ({key: value for key, value in saved.items() if key != "code"}
+            != {key: value for key, value in current.items() if key != "code"}):
+        raise ValueError("code migration cannot change training config, data, weights, runtime or rank layout")
+    changes = migration.get("code_changes")
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("code migration must enumerate exact before/after source hashes")
+    expected = dict(saved["code"])
+    for name, hashes in changes.items():
+        if (not isinstance(hashes, dict) or set(hashes) != {"before", "after"}
+                or name not in expected or expected[name] != hashes["before"]
+                or not isinstance(hashes["after"], str) or len(hashes["after"]) != 64
+                or any(char not in "0123456789abcdef" for char in hashes["after"])
+                or hashes["before"] == hashes["after"]):
+            raise ValueError(f"invalid source migration entry: {name}")
+        expected[name] = hashes["after"]
+    if expected != current["code"]:
+        raise ValueError("current source changes do not exactly match the authorized migration")
+    return migration["reason"]
+
+
 class TrainingCheckpoints:
     def __init__(self, output, device, contract, control_group=None):
         self.output = Path(output).resolve()
@@ -296,7 +328,7 @@ class TrainingCheckpoints:
             raise RuntimeError("training checkpoint failed: " + "; ".join(
                 f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None))
 
-    def select(self, specification="none"):
+    def select(self, specification="none", code_migration=None):
         selection, error = None, None
         if self.rank == 0:
             try:
@@ -315,8 +347,15 @@ class TrainingCheckpoints:
         error = None
         try:
             self.marker = read_marker(self.resume_path)
-            if self.marker["world_size"] != self.world_size or self.marker["contract"] != self.contract:
-                raise ValueError("resume contract mismatch: keep data, code, config, runtime and rank layout unchanged")
+            if self.marker["world_size"] != self.world_size:
+                raise ValueError("resume rank layout differs from the saved checkpoint")
+            if self.marker["contract"] != self.contract:
+                reason = validate_resume_code_migration(
+                    self.marker["contract"], self.contract, self.resume_path, code_migration)
+                if self.rank == 0:
+                    print(f"[Resume] Explicit code-only migration: {reason}; "
+                          "model/AdamW/EMA/RNG/data state preserved, numerical continuation may differ.",
+                          flush=True)
             if self.rank == 0 and file_digest(self.resume_path / "model.pt") != self.marker["files"]["model.pt"]:
                 raise ValueError("model.pt checksum mismatch")
         except (OSError, ValueError) as exc:

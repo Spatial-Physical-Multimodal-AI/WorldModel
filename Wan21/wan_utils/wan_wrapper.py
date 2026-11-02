@@ -124,7 +124,10 @@ class WanDiffusionWrapper(torch.nn.Module):
             is_causal=False,
             local_attn_size=-1,
             sink_size=0,
-            use_camera=False
+            use_camera=False,
+            packed_memory=False,
+            memory_compression_factor=2,
+            memory_recent_frames=8,
     ):
         super().__init__()
 
@@ -134,6 +137,11 @@ class WanDiffusionWrapper(torch.nn.Module):
         else:
             self.model = WanModel.from_pretrained(str(PRETRAINED_ROOT / model_name))
         self.model.eval()
+        if packed_memory and (not is_causal or not use_camera):
+            raise ValueError("packed memory requires a causal camera-conditioned model")
+        self.model.packed_memory = packed_memory
+        self.model.memory_compression_factor = memory_compression_factor
+        self.model.memory_recent_frames = memory_recent_frames
 
         # For non-causal diffusion, all frames share the same timestep
         self.uniform_timestep = not is_causal
@@ -238,13 +246,20 @@ class WanDiffusionWrapper(torch.nn.Module):
         Ks: Optional[torch.Tensor] = None,
         prope_kv_cache: Optional[List[dict]] = None,
         memory_prefix_frames: Optional[int] = None,
+        memory_base_frames: Optional[int] = None,
     ) -> torch.Tensor:
         prompt_embeds = conditional_dict["prompt_embeds"]
         memory_kwargs = {}
         if memory_prefix_frames is not None:
-            if self.uniform_timestep or kv_cache is not None or clean_x is not None or classify_mode:
+            packed = getattr(self.model, "packed_memory", False)
+            if (self.uniform_timestep or kv_cache is not None or classify_mode
+                    or (clean_x is not None and not packed)):
                 raise ValueError("memory prefix attention requires a causal model without KV cache or teacher forcing")
             memory_kwargs["memory_prefix_frames"] = memory_prefix_frames
+            if memory_base_frames is not None:
+                memory_kwargs["memory_base_frames"] = memory_base_frames
+        elif memory_base_frames is not None:
+            raise ValueError("memory_base_frames requires an explicit historical prefix")
 
         # [B, F] -> [B]
         if self.uniform_timestep:
@@ -284,6 +299,7 @@ class WanDiffusionWrapper(torch.nn.Module):
                     aug_t=aug_t,
                     viewmats=viewmats,
                     Ks=Ks,
+                    **memory_kwargs,
                 ).permute(0, 2, 1, 3, 4)
             else:
                 # diffusion forcing or bidirectional

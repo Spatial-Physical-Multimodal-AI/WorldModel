@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from wan_utils.complementary_memory import ComplementaryMemoryBank
-from wan_utils.camera_trajectory import normalize_viewmats
+from wan_utils.camera_trajectory import normalize_viewmats, normalize_viewmats_tensor
 from wan_utils.memory import make_points_local, select_memory_window
 from wan_utils.memory_sampling import denoise_memory_chunk
 from wan_utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper
@@ -26,6 +26,10 @@ class CameraMemoryInferencePipeline(torch.nn.Module):
             raise ValueError("prediction chunks must match the model's attention blocks")
         self.generator.model.num_frame_per_block = self.chunk_size
         self.strategy = args.memory_strategy
+        self.packed = getattr(args, "stage2_recipe", "legacy") == "packed_teacher_forcing"
+        self.refresh_chunks = getattr(args, "prediction_chunks", 1) if self.packed else 1
+        if self.packed and (self.strategy != "complementary" or self.refresh_chunks < 1):
+            raise ValueError("packed memory inference requires complementary memory and positive refresh chunks")
         if self.strategy not in ("complementary", "fov", "recent"):
             raise ValueError(f"unknown memory strategy: {self.strategy}")
         self.points_local = make_points_local() if self.strategy == "fov" else None
@@ -69,6 +73,8 @@ class CameraMemoryInferencePipeline(torch.nn.Module):
         self.max_stored_frames = 0
         self.max_window_frames = 0
         self.last_chunk0_latency = None
+        base_indices, base_memory, macro_cameras, macro_intrinsics = [], None, None, None
+        refresh_start = seed_frames
 
         def append(chunk, start):
             cpu_chunk = chunk.detach().to(device="cpu", dtype=torch.float16)
@@ -90,7 +96,12 @@ class CameraMemoryInferencePipeline(torch.nn.Module):
             for start in range(seed_frames, total, self.chunk_size):
                 started = time.perf_counter()
                 query = cameras[start:start + self.chunk_size]
-                if self.strategy == "complementary":
+                refresh = (start - seed_frames) % (self.refresh_chunks * self.chunk_size) == 0
+                if self.packed and not refresh:
+                    indices = base_indices + list(range(refresh_start, start))
+                    generated = torch.cat(latent_chunks, dim=1)[:, refresh_start:start]
+                    memory = torch.cat((base_memory, generated), dim=1)
+                elif self.strategy == "complementary":
                     selected = bank.select(query)
                     indices = [index for item in selected
                                for index in range(item.start, item.start + self.chunk_size)]
@@ -106,22 +117,42 @@ class CameraMemoryInferencePipeline(torch.nn.Module):
                     memory = (torch.cat(latent_chunks, dim=1)[:, indices]
                               if latent_chunks else noise[:, :0].cpu())
                     self.max_stored_frames = start
-                if (len(indices) > self.args.memory_frames or len(indices) != len(set(indices))
+                budget = self.args.memory_frames + (self.refresh_chunks - 1) * self.chunk_size
+                if (len(indices) > budget or len(indices) != len(set(indices))
                         or any(index >= start for index in indices)):
                     raise RuntimeError("inference memory must be bounded and strictly historical")
                 self.last_memory_indices.append(indices)
                 window = indices + list(range(start, start + self.chunk_size))
                 self.max_window_frames = max(self.max_window_frames, len(window))
+                sampler_kwargs = {}
+                if self.packed:
+                    if refresh:
+                        refresh_start = start
+                        base_indices, base_memory = list(indices), memory
+                        macro_end = min(total, start + self.refresh_chunks * self.chunk_size)
+                        macro_window = indices + list(range(start, macro_end))
+                        macro_cameras = normalize_viewmats_tensor(
+                            torch.from_numpy(cameras[macro_window])[None],
+                            reference_frames=len(indices) + self.chunk_size)
+                        macro_intrinsics = intrinsics[:, macro_window]
+                    window_cameras = macro_cameras[:, :len(window)]
+                    window_intrinsics = macro_intrinsics[:, :len(window)]
+                    sampler_kwargs = {
+                        "memory_base_frames": len(base_indices), "camera_window_normalized": True,
+                    }
+                else:
+                    window_cameras = torch.from_numpy(cameras[window])[None]
+                    window_intrinsics = intrinsics[:, window]
                 chunk = denoise_memory_chunk(
                     self.generator,
                     noise[:, start - seed_frames:start - seed_frames + self.chunk_size].to(self.device, dtype=dtype),
                     memory.to(self.device, dtype=dtype), conditional,
-                    torch.from_numpy(cameras[window])[None].to(self.device),
-                    intrinsics[:, window].to(self.device),
+                    window_cameras.to(self.device), window_intrinsics.to(self.device),
                     steps=self.args.sampling_steps, shift=self.args.timestep_shift,
                     memory_sigma=self.args.inference_memory_sigma,
                     unconditional_dict=unconditional, guidance_scale=self.args.guidance_scale,
-                    memory_frame_indices=torch.tensor([indices], device=self.device, dtype=torch.long))
+                    memory_frame_indices=torch.tensor([indices], device=self.device, dtype=torch.long),
+                    **sampler_kwargs)
                 if self.last_chunk0_latency is None:
                     if chunk.is_cuda:
                         torch.cuda.synchronize(chunk.device)

@@ -1,0 +1,76 @@
+trainer: camera_memory_diffusion
+stage2_recipe: packed_teacher_forcing
+generator_ckpt: checkpoints/stage1/8000/model.pt
+data_path: data/processed/stage2/combined/data
+data_prevalidated: true
+causal: true
+use_camera: true
+teacher_forcing: false
+noise_augmentation_max_timestep: 0
+model_kwargs:
+  timestep_shift: 5.0
+  use_camera: true
+  packed_memory: true
+  memory_compression_factor: 2
+  memory_recent_frames: 8
+generator_fsdp_wrap_strategy: size
+text_encoder_fsdp_wrap_strategy: size
+sharding_strategy: hybrid_full
+mixed_precision: true
+gradient_checkpointing: true
+seed: 0
+num_train_timestep: 1000
+timestep_shift: 5.0
+warp_denoising_step: true
+ts_schedule: false
+denoising_loss_type: flow
+num_frame_per_block: 4
+pred_latent_size: 4
+prediction_chunks: 2
+image_or_video_shape: [1, 28, 16, 60, 104]
+load_raw_video: false
+memory_strategy: complementary
+memory_frames: 20
+temporal_context_size: 8
+memory_bank_capacity: 16
+memory_ridge: 0.05
+memory_sigma_max: 0.08
+recent_sigma_max: 0.04
+teacher_context_sigma: 0.04
+clean_memory_prob: 0.5
+inference_memory_sigma: 0.0
+sampling_steps: 30
+guidance_scale: 5.0
+condition_dropout: 0.1
+negative_prompt: 'Overexposure, static image, blurry details, subtitles, low quality, compression artifacts, deformed geometry, duplicate objects, abrupt scene cuts, flickering.'
+short_causal_steps: 800
+bootstrap_probability: 0.2
+replay_chunks: 1
+replay_denoising_steps: 4
+replay_start_sigma: 0.1
+replay_start_step: 1600
+replay_ramp_steps: 1600
+replay_probability: 0.125
+horizon_frames: [32, 64, 124]
+horizon_steps: [0, 800, 2400]
+horizon_tail_probability: 0.5
+timed_video_primary: true
+auxiliary_fraction: 0.25
+video_fps: 16.0
+batch_size: 1
+grad_accum_steps: 4
+total_batch_size: 32
+num_workers: 4
+lr: 1.0e-05
+lr_warmup_steps: 200
+lr_decay_steps: 8000
+lr_min_ratio: 0.2
+beta1: 0.9
+beta2: 0.999
+weight_decay: 0.01
+max_grad_norm: 1.0
+ema_weight: 0.999
+ema_start_step: 200
+log_iters: 200
+max_steps: 8000
+wandb_project: maiwm_stage2_packed

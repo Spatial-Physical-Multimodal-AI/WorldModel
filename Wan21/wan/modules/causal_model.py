@@ -143,6 +143,7 @@ class CausalWanSelfAttention(nn.Module):
         Ks=None,
         prope_kv_cache=None,
         memory_attention=False,
+        packed_freqs=None,
     ):
         r"""
         Args:
@@ -167,6 +168,8 @@ class CausalWanSelfAttention(nn.Module):
             return q, k, v
 
         q, k, v = qkv_fn(x)
+        if packed_freqs is not None and kv_cache is not None:
+            raise ValueError("packed memory uses explicit causal context, not the legacy KV cache")
 
         # PRoPE: apply BEFORE SP all-to-all so viewmats/Ks and q/k/v have matching lengths
         prope_enabled = (viewmats is not None) and hasattr(self, 'prope_o') and \
@@ -193,6 +196,8 @@ class CausalWanSelfAttention(nn.Module):
             sp_enabled = False
 
         if sp_enabled:
+            if packed_freqs is not None:
+                raise ValueError("packed memory currently requires sp_size=1")
             q = sequence_model_parallel_all_to_all_4D(q, scatter_dim=2, gather_dim=1)
             k = sequence_model_parallel_all_to_all_4D(k, scatter_dim=2, gather_dim=1)
             v = sequence_model_parallel_all_to_all_4D(v, scatter_dim=2, gather_dim=1)
@@ -211,7 +216,7 @@ class CausalWanSelfAttention(nn.Module):
             # With SP padding, full_s may be slightly larger than seq_lens[0]*2,
             # so use > 1.5x threshold instead of exact equality.
             full_s = q.shape[1]
-            is_tf = (full_s > seq_lens[0].item() * 1.5)
+            is_tf = packed_freqs is None and (full_s > seq_lens[0].item() * 1.5)
             if is_tf:
                 # SP + TF: after all-to-all, sequence is interleaved:
                 # [clean_r0, noisy_r0, clean_r1, noisy_r1, ...]
@@ -335,8 +340,13 @@ class CausalWanSelfAttention(nn.Module):
                 # Used by Stage 2 memory conditioning: one noisy sequence (memory
                 # frames lightly noised + current chunk noised) in a single forward
                 # pass, with blockwise causal attention (no clean/noisy split).
-                roped_query = rope_apply(q, grid_sizes, freqs).type_as(v)
-                roped_key = rope_apply(k, grid_sizes, freqs).type_as(v)
+                if packed_freqs is None:
+                    roped_query = rope_apply(q, grid_sizes, freqs).type_as(v)
+                    roped_key = rope_apply(k, grid_sizes, freqs).type_as(v)
+                else:
+                    from .packed_memory import packed_rope_apply
+                    roped_query = packed_rope_apply(q, packed_freqs).type_as(v)
+                    roped_key = packed_rope_apply(k, packed_freqs).type_as(v)
 
                 padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
                 if padded_length > 0:
@@ -551,6 +561,7 @@ class CausalWanAttentionBlock(nn.Module):
         Ks=None,
         prope_kv_cache=None,
         memory_attention=False,
+        packed_freqs=None,
     ):
         r"""
         Args:
@@ -574,7 +585,7 @@ class CausalWanAttentionBlock(nn.Module):
                 seq_lens, grid_sizes,
                 freqs, block_mask, kv_cache, current_start, cache_start,
                 viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache,
-                memory_attention=memory_attention)
+                memory_attention=memory_attention, packed_freqs=packed_freqs)
             x = x + y * e[2].squeeze(2)
 
             # cross-attention & ffn function
@@ -596,7 +607,7 @@ class CausalWanAttentionBlock(nn.Module):
                 seq_lens, grid_sizes,
                 freqs, block_mask, kv_cache, current_start, cache_start,
                 viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache,
-                memory_attention=memory_attention)
+                memory_attention=memory_attention, packed_freqs=packed_freqs)
 
             # with amp.autocast(dtype=torch.float32):
             x = x + (y.unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * e[2]).flatten(1, 2)
@@ -1218,6 +1229,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         viewmats=None,
         Ks=None,
         memory_prefix_frames=None,
+        memory_base_frames=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -1240,6 +1252,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             List[Tensor]:
                 List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
         """
+        if memory_prefix_frames is not None and getattr(self, "packed_memory", False):
+            if clip_fea is not None or y is not None or self.model_type != "t2v":
+                raise ValueError("packed memory supports the camera-conditioned T2V backbone")
+            return self._forward_packed_memory(
+                x, t, context, viewmats, Ks, memory_prefix_frames,
+                memory_base_frames, clean_x, aug_t)
+        if memory_base_frames is not None:
+            raise ValueError("memory_base_frames requires the packed memory recipe")
         if self.model_type == 'i2v':
             assert clip_fea is not None and y is not None
         # params
@@ -1483,6 +1503,78 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         # unpatchify
         x = self.unpatchify(x, grid_sizes)
         return torch.stack(x)
+
+    def _forward_packed_memory(self, x, t, context, viewmats, Ks, prefix,
+                               base_frames=None, clean_x=None, aug_t=None):
+        from .packed_memory import (
+            pack_memory_tokens, packed_block_mask, packed_rotary_frequencies,
+        )
+
+        if _HAS_CLEANCODE_INFRA and get_parallel_state().sp_enabled:
+            raise ValueError("packed memory requires sp_size=1")
+        base = prefix if base_frames is None else base_frames
+        batch, _, frames, height, width = x.shape
+        if (t.shape != (batch, frames) or viewmats is None or Ks is None
+                or viewmats.shape != (batch, frames, 4, 4)
+                or Ks.shape != (batch, frames, 3, 3)):
+            raise ValueError("packed memory requires frame-aligned noise levels and cameras")
+        if self.freqs.device != x.device:
+            self.freqs = self.freqs.to(x.device)
+        patches = self.patch_embedding(x)
+        clean_patches = None if clean_x is None else self.patch_embedding(clean_x)
+        tokens = pack_memory_tokens(
+            patches, base, prefix, self.num_frame_per_block,
+            self.memory_compression_factor, self.memory_recent_frames, clean_patches)
+        hidden = tokens.values
+        key = ("packed", str(x.device), tuple(x.shape[2:]), base, prefix,
+               clean_x is not None, self.num_frame_per_block,
+               self.memory_compression_factor, self.memory_recent_frames)
+        if self.block_mask is None or self._block_mask_key != key:
+            self.block_mask = packed_block_mask(tokens)
+            self._block_mask_key = key
+        self.last_packed_token_count = hidden.shape[1]
+        self.last_packed_target_tokens = tokens.target_tokens
+
+        frame_embed = self.time_embedding(
+            sinusoidal_embedding_1d(self.freq_dim, t.flatten()).type_as(hidden)).reshape(batch, frames, self.dim)
+        frame_modulation = self.time_projection(frame_embed).reshape(batch, frames, 6, self.dim)
+        modulation = frame_modulation[:, tokens.frames]
+        if clean_x is not None:
+            clean_t = torch.zeros_like(t) if aug_t is None else aug_t
+            if clean_t.shape != t.shape:
+                raise ValueError("clean-context timesteps must be frame-aligned")
+            clean_embed = self.time_embedding(
+                sinusoidal_embedding_1d(self.freq_dim, clean_t.flatten()).type_as(hidden))
+            clean_modulation = self.time_projection(clean_embed).reshape(batch, frames, 6, self.dim)
+            modulation = torch.where(
+                (tokens.roles[None] == 1)[..., None, None],
+                clean_modulation[:, tokens.frames], modulation)
+        text = self.text_embedding(torch.stack([
+            torch.cat([item, item.new_zeros(self.text_len - item.size(0), item.size(1))])
+            for item in context
+        ]))
+        kwargs = dict(
+            e=modulation, seq_lens=torch.full((batch,), hidden.shape[1], dtype=torch.long),
+            grid_sizes=torch.tensor([[frames, patches.shape[-2], patches.shape[-1]]] * batch),
+            freqs=self.freqs, context=text, context_lens=None, block_mask=self.block_mask,
+            memory_attention=True, viewmats=viewmats[:, tokens.frames],
+            Ks=Ks[:, tokens.frames],
+            packed_freqs=packed_rotary_frequencies(tokens.positions, self.freqs),
+        )
+        for block in self.blocks:
+            if torch.is_grad_enabled() and self.gradient_checkpointing:
+                hidden = torch.utils.checkpoint.checkpoint(
+                    block, hidden, **kwargs, use_reentrant=False)
+            else:
+                hidden = block(hidden, **kwargs)
+        target_frames = frames - prefix
+        output = self.head(
+            hidden[:, -tokens.target_tokens:],
+            frame_embed[:, prefix:].unsqueeze(2))
+        grid = torch.tensor([[target_frames, patches.shape[-2], patches.shape[-1]]] * batch)
+        output = torch.stack(self.unpatchify(output, grid))
+        # Historical outputs have no loss; only their hidden states condition the targets.
+        return torch.cat((output.new_zeros(batch, self.out_dim, prefix, height, width), output), dim=2)
 
     def forward(
         self,

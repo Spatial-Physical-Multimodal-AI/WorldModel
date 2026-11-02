@@ -81,21 +81,28 @@ def stage2_worker(rank, replicas, port, directory, mode):
         torch.cuda.set_per_process_memory_fraction(fraction, rank)
     directory = Path(directory)
     full_model = os.environ.get("MAI_TEST_STAGE2_FULL_MODEL") == "1"
+    packed = os.environ.get("MAI_TEST_STAGE2_PACKED") == "1"
     checkpoint = ROOT / "checkpoints/stage1/8000/model.pt" if full_model else directory / "initial.pt"
     config = OmegaConf.merge(
         OmegaConf.load(ROOT / "Wan21/configs/default_config.yaml"),
-        OmegaConf.load(ROOT / "Wan21/configs/causal_camera_memory.yaml"),
+        OmegaConf.load(ROOT / ("Wan21/configs/causal_camera_memory_v2.yaml" if packed
+                              else "Wan21/configs/causal_camera_memory.yaml")),
         {"generator_ckpt": str(checkpoint), "data_path": str(directory / "data"),
          "logdir": str(directory / ("baseline" if mode == "full" else "resumed")),
          "wandb_save_dir": str(directory), "disable_wandb": True, "sp_size": 1, "tf": False,
          "seed": 17, "num_workers": 2, "max_steps": 4, "no_save": False,
-         "total_batch_size": 2 * replicas, "image_or_video_shape": [1, 24, 16, 4, 4],
+         "total_batch_size": 2 * replicas, "grad_accum_steps": 2,
+         "image_or_video_shape": [1, 28 if packed else 24, 16, 4, 4],
          "horizon_steps": [0, 1, 2], "bootstrap_probability": 0,
          "ema_start_step": 1,
          "replay_start_step": 0, "replay_ramp_steps": 1, "replay_probability": 1,
          "replay_denoising_steps": 1, "log_iters": 2,
          "resume_from": str(directory / "resumed") if mode == "resume" else "none"},
     )
+    if packed:
+        config.short_causal_steps = 1
+        config.lr_warmup_steps = 2
+        config.lr_decay_steps = 6
     factory = CausalWanModel.from_pretrained if full_model else small_causal
     with mock.patch("wan_utils.wan_wrapper.CausalWanModel.from_pretrained", side_effect=factory), \
             mock.patch("wan_utils.wan_wrapper.WanTextEncoder", SmallText):

@@ -107,34 +107,48 @@ def parse_trajectory(traj_str: str) -> np.ndarray:
 
 
 def normalize_viewmats(viewmats: np.ndarray) -> np.ndarray:
-    """Use the training convention: first-camera alignment and unit displacement."""
+    """Share Stage1/Stage2 first-camera alignment and unit displacement."""
     viewmats = np.asarray(viewmats, dtype=np.float32)
     if (viewmats.ndim != 3 or viewmats.shape[1:] != (4, 4)
             or len(viewmats) == 0 or not np.isfinite(viewmats).all()):
         raise ValueError("camera trajectory must be a finite non-empty (T,4,4) array")
-    c2w = np.linalg.inv(viewmats)
-    origin_inverse = np.linalg.inv(c2w[0])
-    aligned = np.array([origin_inverse @ camera for camera in c2w])
-    normalized = np.linalg.inv(aligned).astype(np.float32)
-    scale = float(np.linalg.norm(normalized[:, :3, 3], axis=1).max())
-    if scale > 1e-6:
-        normalized[:, :3, 3] /= scale
-    return normalized
+    return normalize_viewmats_tensor(torch.from_numpy(viewmats.copy())[None])[0].numpy()
 
 
-def normalize_viewmats_tensor(viewmats: torch.Tensor) -> torch.Tensor:
-    """Normalize each actual model window in FP32, using the Stage 1 convention."""
+def normalize_viewmats_tensor(viewmats: torch.Tensor, reference_frames=None) -> torch.Tensor:
+    """Align rigid cameras without mixing translation into rotation through a 4x4 inverse."""
     if viewmats.ndim != 4 or viewmats.shape[-2:] != (4, 4) or viewmats.shape[1] == 0:
         raise ValueError("camera windows must have shape (B,T,4,4) with T > 0")
-    matrices = viewmats.float()
+    matrices = viewmats.double()
     if not torch.isfinite(matrices).all():
         raise ValueError("camera windows must be finite")
-    aligned = matrices @ torch.linalg.inv(matrices[:, :1])
-    translation = aligned[:, :, :3, 3]
-    scale = torch.linalg.vector_norm(translation, dim=-1).amax(dim=1)[:, None, None]
+    bottom = matrices.new_tensor([0, 0, 0, 1])
+    if not torch.allclose(matrices[..., 3, :], bottom.expand_as(matrices[..., 3, :]),
+                          atol=1e-6, rtol=0):
+        raise ValueError("camera windows must contain homogeneous rigid transforms")
+    rotation = matrices[..., :3, :3]
+    # Invert only the 3x3 rotation, never the translation-bearing 4x4 matrix.
+    # Deltas keep identical poses exactly static despite rounded input rotations.
+    rotation_delta = (rotation - rotation[:, :1]) @ torch.linalg.inv(rotation[:, :1])
+    relative_rotation = torch.eye(3, device=matrices.device, dtype=torch.float64) + rotation_delta
+    translation = (matrices[..., :3, 3] - matrices[:, :1, :3, 3]
+                   - (rotation_delta @ matrices[:, :1, :3, 3, None]).squeeze(-1))
+    aligned = torch.eye(4, device=matrices.device, dtype=torch.float64).expand_as(matrices).clone()
+    aligned[..., :3, :3] = relative_rotation
+    # The reference camera is exactly identity, even after finite-precision cancellation.
+    aligned[:, 0, :3, :3] = torch.eye(3, device=matrices.device, dtype=torch.float64)
+    translation[:, 0] = 0
+    if reference_frames is not None and (
+            type(reference_frames) is not int or not 1 <= reference_frames <= viewmats.shape[1]):
+        raise ValueError("reference_frames must select a nonempty causal camera prefix")
+    reference = translation if reference_frames is None else translation[:, :reference_frames]
+    scale = torch.linalg.vector_norm(reference, dim=-1).amax(dim=1)[:, None, None]
     aligned[:, :, :3, 3] = torch.where(
         scale > 1e-6, translation / scale.clamp_min(1e-6), translation)
-    return aligned
+    normalized = aligned.float()
+    if not torch.isfinite(normalized).all():
+        raise ValueError("normalized camera window is outside the finite FP32 range")
+    return normalized
 
 
 def load_stage2_npz_viewmats(npz_path, num_latents, video_fps, source_fps=None, start_frame=0):

@@ -20,7 +20,7 @@ from wan_utils.distributed import (
 )
 from wan_utils.misc import set_seed
 from wan_utils.stage2_data import (
-    ResumableTrainingLoader, report_coverage, validate_training_config,
+    ResumableTrainingLoader, report_coverage, stage2_learning_rate, validate_training_config,
 )
 from wan_utils.training_resume import (
     TrainingCheckpoints, build_contract, restore_rng,
@@ -35,6 +35,8 @@ class Trainer:
         if not Path(config.generator_ckpt).is_file():
             raise FileNotFoundError(f"Stage 2 requires a Stage 1 checkpoint: {config.generator_ckpt}")
         self.accumulation = int(config.grad_accum_steps)
+        self.packed = getattr(config, "stage2_recipe", "legacy") == "packed_teacher_forcing"
+        self.target_frames = config.pred_latent_size * getattr(config, "prediction_chunks", 1)
         self.horizon_frames = list(config.horizon_frames)
         self.horizon_steps = list(config.horizon_steps)
         prevalidated = getattr(config, "data_prevalidated", False)
@@ -49,7 +51,8 @@ class Trainer:
             memory_ridge=config.memory_ridge, include_replay=True,
             replay_chunks=config.replay_chunks, include_bootstrap=True,
             horizon_tail_probability=config.horizon_tail_probability,
-            validate_on_init=not prevalidated)
+            validate_on_init=not prevalidated,
+            prediction_chunks=getattr(config, "prediction_chunks", 1))
         try:
             self.eligible_indices = self.dataset.validate_curriculum(config)
         except ValueError:
@@ -125,7 +128,9 @@ class Trainer:
         probability = self.config.replay_probability * min(1.0, max(0.0, (self.step - start) / ramp))
         choice = torch.tensor([0, self.config.memory_frames], dtype=torch.int64, device=self.device)
         if self.is_main_process:
-            if torch.rand((), device=self.device) < self.config.bootstrap_probability:
+            bootstrap_probability = (1.0 if self.packed and self.step < self.config.short_causal_steps
+                                     else self.config.bootstrap_probability)
+            if torch.rand((), device=self.device) < bootstrap_probability:
                 choice[1] = self.config.pred_latent_size * torch.randint(
                     self.config.memory_frames // self.config.pred_latent_size, (), device=self.device)
             else:
@@ -136,6 +141,9 @@ class Trainer:
 
     def train_one_step(self):
         horizon = self.current_horizon()
+        learning_rate = stage2_learning_rate(self.config, self.step)
+        for group in self.generator_optimizer.param_groups:
+            group["lr"] = learning_rate
         self.generator_optimizer.zero_grad(set_to_none=True)
         use_replay, bootstrap_prefix = self._training_choices()
         loss_sum = torch.zeros((), device=self.device)
@@ -176,14 +184,14 @@ class Trainer:
             loss_sum += loss.detach() / self.accumulation
             sigma_sum += metrics["memory_sigma"] / self.accumulation
             target_frame = (loss.new_tensor(bootstrap_prefix) if bootstrap_prefix is not None
-                            else tensors["frame_indices"][:, -self.config.pred_latent_size].float().mean())
+                            else tensors["frame_indices"][:, -self.target_frames].float().mean())
             frame_sum += target_frame / self.accumulation
             if bootstrap_prefix is None:
                 effective_sum += tensors["effective_horizon"].float().mean() / self.accumulation
                 full_sum += ((tensors["effective_horizon"] == tensors["requested_horizon"])
                              & tensors["timed_video"]).float().mean() / self.accumulation
             else:
-                effective_sum += (bootstrap_prefix + self.config.pred_latent_size) / self.accumulation
+                effective_sum += (bootstrap_prefix + self.target_frames) / self.accumulation
         grad_norm = self.model.generator.clip_grad_norm_(self.max_grad_norm)
         if not torch.isfinite(grad_norm):
             raise FloatingPointError("non-finite Stage 2 generator gradients")
@@ -208,6 +216,8 @@ class Trainer:
             "effective_horizon_mean": effective_sum.item() / dist.get_world_size(),
             "timed_full_horizon_fraction": full_sum.item() / dist.get_world_size(),
             "prefix_frames": metrics["prefix_frames"],
+            "learning_rate": learning_rate,
+            "supervised_latent_frames": self.target_frames,
         }
         if self.is_main_process:
             print(f"step={self.step} loss={metrics['generator_loss']:.6f} "
@@ -215,7 +225,10 @@ class Trainer:
                   f"horizon={metrics['horizon_frames']} target_frame={metrics['target_frame_mean']:.1f} "
                   f"effective_horizon={metrics['effective_horizon_mean']:.1f} "
                   f"timed_full={metrics['timed_full_horizon_fraction']:.2f} "
-                  f"replay={int(use_replay)}", flush=True)
+                  f"replay={int(use_replay)}"
+                  + (f" lr={learning_rate:.8g} supervised_latents={self.target_frames} "
+                     f"phase={'short_causal' if self.step <= self.config.short_causal_steps else 'long_memory'}"
+                     if self.packed else ""), flush=True)
             if not self.disable_wandb:
                 wandb.log(metrics, step=self.step)
         return metrics

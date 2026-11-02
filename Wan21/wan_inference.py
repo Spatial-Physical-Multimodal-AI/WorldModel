@@ -165,7 +165,8 @@ else:
 
 if is_memory:
     from wan_utils.checkpoint import load_generator_checkpoint
-    load_generator_checkpoint(pipeline.generator, args.checkpoint_path, use_ema=args.use_ema)
+    load_generator_checkpoint(pipeline.generator, args.checkpoint_path,
+                              use_ema=args.use_ema, expected_config=config)
 elif args.checkpoint_path:
     state_dict = torch.load(args.checkpoint_path, map_location="cpu")
     key = 'generator_ema'

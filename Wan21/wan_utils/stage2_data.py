@@ -25,7 +25,8 @@ def data_requirements(config):
     memory = _integer(config.memory_frames, "memory_frames")
     replay = _integer(config.replay_chunks, "replay_chunks")
     horizons = list(config.horizon_frames)
-    minimum = memory + (replay + 1) * chunk
+    targets = _integer(getattr(config, "prediction_chunks", 1), "prediction_chunks")
+    minimum = memory + (replay + targets) * chunk
     if (not math.isfinite(fps) or fps <= 0 or not horizons or memory % chunk
             or any(type(value) is not int for value in horizons)
             or horizons != sorted(set(horizons))
@@ -47,10 +48,11 @@ def data_requirements(config):
 
 
 def training_resolution(config):
+    target_frames = config.pred_latent_size * getattr(config, "prediction_chunks", 1)
     shape = list(getattr(config, "image_or_video_shape",
-                         [1, config.memory_frames + config.pred_latent_size, 16, 60, 104]))
+                         [1, config.memory_frames + target_frames, 16, 60, 104]))
     if (len(shape) != 5 or any(type(dim) is not int or dim < 1 for dim in shape)
-            or shape[1] != config.memory_frames + config.pred_latent_size or shape[2] != 16
+            or shape[1] != config.memory_frames + target_frames or shape[2] != 16
             or shape[3] % 2 or shape[4] % 2):
         raise ValueError("image_or_video_shape must be (B,memory+prediction,16,even_H,even_W)")
     return shape[3] * 8, shape[4] * 8
@@ -101,6 +103,42 @@ def validate_training_config(config):
     decay = getattr(config, "weight_decay", 0.01)
     if not math.isfinite(decay) or decay < 0:
         raise ValueError("weight_decay must be finite and nonnegative")
+    recipe = getattr(config, "stage2_recipe", "legacy")
+    if recipe not in ("legacy", "packed_teacher_forcing"):
+        raise ValueError(f"unknown Stage 2 recipe: {recipe}")
+    if recipe == "legacy":
+        if (getattr(config, "prediction_chunks", 1) != 1
+                or getattr(config.model_kwargs, "packed_memory", False)):
+            raise ValueError("multiple prediction chunks/packed memory require packed_teacher_forcing")
+    else:
+        if (not getattr(config.model_kwargs, "packed_memory", False)
+                or config.memory_strategy != "complementary"
+                or config.model_kwargs.memory_recent_frames != config.temporal_context_size):
+            raise ValueError("packed teacher forcing requires matching complementary memory settings")
+        factor = _integer(config.model_kwargs.memory_compression_factor, "memory_compression_factor")
+        if any(size % (2 * factor) for size in config.image_or_video_shape[-2:]):
+            raise ValueError("latent spatial dimensions must be divisible by twice the compression factor")
+        _integer(config.short_causal_steps, "short_causal_steps", minimum=0)
+        _integer(config.lr_warmup_steps, "lr_warmup_steps", minimum=0)
+        _integer(config.lr_decay_steps, "lr_decay_steps")
+        if config.lr_decay_steps <= config.lr_warmup_steps or not 0 < config.lr_min_ratio <= 1:
+            raise ValueError("invalid warmup/cosine learning-rate schedule")
+        if not 0 <= config.teacher_context_sigma < 1:
+            raise ValueError("teacher_context_sigma must lie in [0,1)")
+        if type(config.timed_video_primary) is not bool or not 0 <= config.auxiliary_fraction < 1:
+            raise ValueError("invalid timed-video/auxiliary sampling policy")
+
+
+def stage2_learning_rate(config, completed_steps):
+    """A step-indexed schedule needs no additional mutable state on resume."""
+    if getattr(config, "stage2_recipe", "legacy") == "legacy":
+        return config.lr
+    if completed_steps < config.lr_warmup_steps:
+        return config.lr * (completed_steps + 1) / max(1, config.lr_warmup_steps)
+    progress = min(1.0, (completed_steps - config.lr_warmup_steps)
+                   / (config.lr_decay_steps - config.lr_warmup_steps))
+    ratio = config.lr_min_ratio + (1 - config.lr_min_ratio) * (1 + math.cos(math.pi * progress)) / 2
+    return config.lr * ratio
 
 
 def fixed_fps_indices(nf, target_frames, source_fps, target_fps):
@@ -150,7 +188,8 @@ class HorizonSampler(torch.utils.data.Sampler):
     """Alternate full-horizon and auxiliary draws without changing DDP epoch lengths."""
 
     def __init__(self, sampler, horizon, eligible_indices, seed=0,
-                 auxiliary_indices=None, sequence_lengths=None, chunk_size=4):
+                 auxiliary_indices=None, sequence_lengths=None, chunk_size=4,
+                 auxiliary_fraction=None):
         self.sampler = sampler
         self.horizon = horizon
         self.eligible_indices = eligible_indices
@@ -161,6 +200,7 @@ class HorizonSampler(torch.utils.data.Sampler):
             key: set(indices.tolist()) for key, indices in auxiliary_indices.items()})
         self.sequence_lengths = sequence_lengths
         self.chunk_size = chunk_size
+        self.auxiliary_fraction = auxiliary_fraction
         self.draws = 0
         if auxiliary_indices is not None and (sequence_lengths is None or chunk_size < 1):
             raise ValueError("auxiliary sampling requires sequence lengths and a positive chunk size")
@@ -178,8 +218,10 @@ class HorizonSampler(torch.utils.data.Sampler):
     def select(self, index, horizon, draw, generator):
         eligible = self.eligible_indices[horizon]
         eligible_set = self.eligible_sets[horizon]
+        auxiliary_draw = (draw % 2 == 1 if self.auxiliary_fraction is None else
+                          torch.rand((), generator=generator).item() < self.auxiliary_fraction)
         auxiliary = (self.auxiliary_indices is not None
-                     and len(self.auxiliary_indices[horizon]) > 0 and draw % 2 == 1)
+                     and len(self.auxiliary_indices[horizon]) > 0 and auxiliary_draw)
         if auxiliary:
             eligible = self.auxiliary_indices[horizon]
             eligible_set = self.auxiliary_sets[horizon]
@@ -298,7 +340,8 @@ class ResumableTrainingLoader:
     def __init__(self, dataset, sampler, config, horizon, eligible_indices, auxiliary_indices,
                  sequence_lengths, *, pin_memory=True):
         sampling = HorizonSampler(sampler, horizon, eligible_indices, config.seed,
-                                  auxiliary_indices, sequence_lengths, config.pred_latent_size)
+                                  auxiliary_indices, sequence_lengths, config.pred_latent_size,
+                                  getattr(config, "auxiliary_fraction", None))
         self.workers = int(config.num_workers)
         self.accumulation = int(config.grad_accum_steps)
         self.plan = _RecordedBatchPlan(sampling, int(config.batch_size), self.workers)
@@ -422,7 +465,8 @@ def report_coverage(dataset, config, eligible):
     fps, minimum, _ = data_requirements(config)
     print(f"Stage 2 data: rows={len(dataset)}, minimum={minimum}, video_fps={fps:g}", flush=True)
     for horizon, indices in eligible.items():
-        suffix = " (timed video required)" if horizon == max(config.horizon_frames) else ""
+        suffix = (" (timed video required)" if horizon == max(config.horizon_frames)
+                  or getattr(config, "timed_video_primary", False) else "")
         print(f"  horizon={horizon}: {len(indices)} full / {len(dataset.auxiliary_indices[horizon])} auxiliary rows, "
               f"{(4 * horizon - 3) / fps:.4f}s playback{suffix}", flush=True)
 
@@ -433,7 +477,8 @@ def validate_lmdb(data_path, config, check_records=False):
     dataset = CameraMemoryLMDBDataset(
         str(data_path), memory_frames=config.memory_frames,
         temporal_context_size=config.temporal_context_size, pred_latent_size=config.pred_latent_size,
-        include_replay=True, replay_chunks=config.replay_chunks, validate_on_init=True)
+        include_replay=True, replay_chunks=config.replay_chunks, validate_on_init=True,
+        prediction_chunks=getattr(config, "prediction_chunks", 1))
     try:
         eligible = dataset.validate_curriculum(config)
         if check_records:

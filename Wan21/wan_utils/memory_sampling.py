@@ -22,7 +22,8 @@ def replace_generated_history(memory, frame_indices, generated_history):
 def denoise_memory_chunk(generator, noise, memory, conditional_dict, viewmats, Ks,
                          steps=30, shift=5.0, memory_sigma=0.0,
                          unconditional_dict=None, guidance_scale=1.0,
-                         memory_frame_indices=None, initial_clean=None, start_sigma=1.0):
+                         memory_frame_indices=None, initial_clean=None, start_sigma=1.0,
+                         memory_base_frames=None, camera_window_normalized=False):
     """Sample a new chunk, or reconstruct paired past data from a physical start sigma."""
     if type(steps) is not int or steps < 1 or not 0 <= memory_sigma < 1:
         raise ValueError("sampling steps must be positive and memory_sigma must be in [0,1)")
@@ -44,8 +45,18 @@ def denoise_memory_chunk(generator, noise, memory, conditional_dict, viewmats, K
         raise ValueError("camera frames do not match the memory plus prediction window")
     if memory_frame_indices is not None and memory_frame_indices.shape != memory.shape[:2]:
         raise ValueError("memory frame indices must match the historical prefix")
-    viewmats = normalize_viewmats_tensor(viewmats.to(noise.device)).to(dtype=noise.dtype)
+    if memory_base_frames is not None and not 0 <= memory_base_frames <= prefix:
+        raise ValueError("base memory must be contained in the historical prefix")
+    if type(camera_window_normalized) is not bool:
+        raise ValueError("camera_window_normalized must be a boolean")
+    viewmats = viewmats.to(noise.device)
+    if not camera_window_normalized:
+        viewmats = normalize_viewmats_tensor(viewmats)
+    elif not torch.isfinite(viewmats).all():
+        raise ValueError("normalized camera window must be finite")
+    viewmats = viewmats.to(dtype=noise.dtype)
     Ks = Ks.to(device=noise.device, dtype=noise.dtype)
+    memory_kwargs = {} if memory_base_frames is None else {"memory_base_frames": memory_base_frames}
     # Invert the time shift so start_sigma denotes the actual corruption, not pre-shift time.
     sigma_max = start_sigma / (shift - (shift - 1) * start_sigma)
     scheduler = FlowMatchScheduler(num_inference_steps=steps, shift=shift, sigma_max=sigma_max,
@@ -71,12 +82,14 @@ def denoise_memory_chunk(generator, noise, memory, conditional_dict, viewmats, K
         window = torch.cat((memory_noisy, x.to(noise.dtype)), dim=1)
         flow, _ = generator(
             noisy_image_or_video=window, conditional_dict=conditional_dict,
-            timestep=timestep, viewmats=viewmats, Ks=Ks, memory_prefix_frames=prefix)
+            timestep=timestep, viewmats=viewmats, Ks=Ks, memory_prefix_frames=prefix,
+            **memory_kwargs)
         flow = flow[:, prefix:].float()
         if unconditional_dict is not None and guidance_scale != 1:
             uncond, _ = generator(
                 noisy_image_or_video=window, conditional_dict=unconditional_dict,
-                timestep=timestep, viewmats=viewmats, Ks=Ks, memory_prefix_frames=prefix)
+                timestep=timestep, viewmats=viewmats, Ks=Ks, memory_prefix_frames=prefix,
+                **memory_kwargs)
             uncond = uncond[:, prefix:].float()
             flow = uncond + guidance_scale * (flow - uncond)
         x = x + (sigmas[index + 1] - sigmas[index]) * flow
